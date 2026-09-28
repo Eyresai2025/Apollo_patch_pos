@@ -6,6 +6,17 @@ import json
 from pathlib import Path
 from typing import Any, Dict
 
+from src.COMMON.camera_role_mapping import (
+    camera_mapping_shared_inner_bead,
+    get_authoritative_camera_role_mapping,
+    validate_camera_profile_role_mapping,
+    validate_camera_role_mapping,
+)
+from src.COMMON.camera_geometry_contract import (
+    validate_camera_profile_geometry,
+    format_camera_geometry_validation,
+)
+
 
 def _safe_sku(sku_name: str) -> str:
     sku = str(sku_name or "").strip()
@@ -46,6 +57,46 @@ def load_sku_camera_profile(media_root: str, sku_name: str) -> Dict[str, Any]:
     cameras = profile.get("cameras", {})
     if not isinstance(cameras, dict) or not cameras:
         raise ValueError(f"No camera settings found in profile: {path}")
+
+    # AP-019: physical role assignment is owned by the machine configuration,
+    # not by an SKU JSON file. Block Live/New-SKU capture before any stream is
+    # opened when a profile contains a stale/swapped physical camera serial.
+    project_root = Path(__file__).resolve().parents[2]
+    authoritative_mapping = get_authoritative_camera_role_mapping(project_root)
+    shared_inner_bead = camera_mapping_shared_inner_bead(project_root)
+    authority_check = validate_camera_role_mapping(
+        authoritative_mapping, shared_inner_bead=shared_inner_bead
+    )
+    if not authority_check["valid"]:
+        raise ValueError(
+            "Invalid machine camera role mapping: "
+            + "; ".join(authority_check["errors"])
+        )
+
+    profile_mapping_check = validate_camera_profile_role_mapping(
+        cameras,
+        authoritative_mapping,
+        shared_inner_bead=shared_inner_bead,
+        require_all_roles=True,
+    )
+    if not profile_mapping_check["valid"]:
+        raise ValueError(
+            f"Camera profile physical-role preflight failed for SKU={sku}: "
+            + "; ".join(profile_mapping_check["errors"])
+        )
+
+    # AP-021: reject unsupported 4K geometry/final-height combinations
+    # before Main_cam or New-SKU capture can apply/open the profile.
+    geometry_check = validate_camera_profile_geometry(
+        cameras,
+        project_root=project_root,
+        require_all_roles=True,
+    )
+    if not geometry_check["valid"]:
+        raise ValueError(
+            f"Camera profile geometry preflight failed for SKU={sku}: "
+            + format_camera_geometry_validation(geometry_check)
+        )
 
     return profile
 

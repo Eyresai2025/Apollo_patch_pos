@@ -30,6 +30,8 @@ import torch
 from src.COMMON.config import get_config
 from src.COMMON.structured_logging import get_logger
 from src.COMMON.barcode_context import build_barcode_context
+from src.COMMON.ai_bundle_preflight import assert_loaded_ai_bundle_ready
+from src.COMMON.inspection_failure_policy import apply_inspection_failure_policy
 from src.camera.HARDWARE_TRIGGER import get_camera_to_side_map, get_side_to_camera_map
 from src.models.patchcore_runtime import (
     PatchCoreSideRuntime,
@@ -593,16 +595,29 @@ def build_image_map_from_capture_root(
 
 
 def combine_tire_decision(side_results: Dict[str, Dict[str, Any]]) -> str:
-    labels = [str(result.get("final_label", "")).upper() for result in side_results.values()]
+    """Combine side labels with system/inference failure taking precedence.
+
+    AP-048: a tyre defect and an inference failure are different conditions.
+    If any required side did not complete successfully, the aggregate result is
+    INSPECTION_ERROR even when another completed side detected a real DEFECT.
+    """
+    results = list(side_results.values())
+    labels = [str(result.get("final_label", "")).strip().upper() for result in results]
+    statuses = [str(result.get("pipeline_status", "")).strip().upper() for result in results]
+
+    if (
+        not results
+        or any(status != "COMPLETED" for status in statuses)
+        or any(label in {"", "INVALID", "FAILED", "FAIL", "ERROR", "UNKNOWN", "INSPECTION_ERROR"} for label in labels)
+    ):
+        return "INSPECTION_ERROR"
     if any(label == "DEFECT" for label in labels):
         return "DEFECT"
     if any(label == "SUSPECT" for label in labels):
         return "SUSPECT"
-    if any(label in {"INVALID", "FAILED"} for label in labels):
-        return "INVALID"
     if labels and all(label in {"OK", "PASS", "GOOD"} for label in labels):
         return "OK"
-    return "INVALID"
+    return "INSPECTION_ERROR"
 
 
 def build_all_runtimes(
@@ -653,7 +668,7 @@ def build_all_runtimes(
         _RUNTIME_CACHE[cache_key] = runtime
         side_runtimes[side_name] = runtime
 
-    return {
+    runtime_bundle = {
         "configured": True,
         "pipeline": "PATCHCORE_FIVE_SIDE",
         "sku_name": sku_name,
@@ -663,6 +678,16 @@ def build_all_runtimes(
         "side_runtimes": side_runtimes,
         "loaded_at": datetime.now().isoformat(timespec="seconds"),
     }
+
+    # AP-042 mandatory AI-bundle gate.  This validates the exact loaded
+    # runtimes/artifacts that inference will use.  No camera/PLC/laser I/O has
+    # occurred at this point, so any failure is fail-closed before hardware arm.
+    runtime_bundle["ai_bundle_preflight"] = assert_loaded_ai_bundle_ready(
+        runtime_bundle,
+        sku_name=sku_name,
+        sides=sides,
+    )
+    return runtime_bundle
 
 
 def _apply_tyre_name_to_runtimes(runtimes: Dict[str, Any], tyre_name: str) -> None:
@@ -886,6 +911,14 @@ def run_cycle(
         "active_sides": sides,
         "r_source_side": get_r_source_side(),
     }
+
+    # AP-048: annotate and normalize the complete tyre result after every
+    # required side has either completed or produced explicit failure evidence.
+    # This gives inference/system failure precedence over DEFECT and prevents a
+    # partial five-side cycle from looking like a normal production result.
+    payload = apply_inspection_failure_policy(payload, required_sides=sides)
+    final_label = str(payload.get("final_label") or "INSPECTION_ERROR")
+    pipeline_status = str(payload.get("pipeline_status") or "FAILED")
 
     if SAVE_CYCLE_SUMMARY:
         rows = []

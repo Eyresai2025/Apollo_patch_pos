@@ -70,7 +70,7 @@ WORKFLOW_STEPS = [
     ("axis_teaching", "Axis Teaching"),
     ("capture", "Capture"),
     ("image_processing", "Image Processing"),
-    ("r_recipe", "R Recipe"),
+    ("r_recipe", "Recipe Creation"),
     ("offset", "Offset"),
     ("cropping", "Cropping"),
     ("patch_creation", "Patch Creation"),

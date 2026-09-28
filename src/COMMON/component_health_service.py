@@ -2,8 +2,9 @@
 
 import os
 import time
-import shutil
 from pathlib import Path
+
+from src.COMMON.storage_safety import check_storage_admission
 
 
 class ComponentHealthService:
@@ -193,14 +194,28 @@ class ComponentHealthService:
         }
 
         try:
-            usage = shutil.disk_usage(str(self.media_path))
-            free_gb = usage.free / (1024 ** 3)
-
-            result["ok"] = free_gb >= self.storage_min_free_gb
-            result["text"] = f"{free_gb:.1f} GB free"
+            # AP-108: health and production admission now share one storage
+            # contract. The existing STORAGE_MIN_FREE_GB setting is reused; no
+            # second threshold is introduced. A tiny atomic write probe also
+            # catches a path/permission failure that free-space alone misses.
+            admission = check_storage_admission(
+                self.media_path,
+                min_free_gb=self.storage_min_free_gb,
+                probe_writable=True,
+            )
+            free_gb = admission.get("free_gb")
+            result["ok"] = bool(admission.get("ok"))
+            result["text"] = (
+                f"{float(free_gb):.1f} GB free"
+                if free_gb is not None
+                else str(admission.get("reason") or "Storage check failed")
+            )
             result["detail"] = {
-                "free_gb": round(free_gb, 2),
-                "min_required_gb": self.storage_min_free_gb,
+                "free_gb": free_gb,
+                "min_required_gb": admission.get("min_required_gb"),
+                "writable": admission.get("writable"),
+                "path": admission.get("path"),
+                "reason": admission.get("reason"),
             }
 
         except Exception as e:

@@ -9,6 +9,13 @@ import numpy as np
 import cv2
 
 from src.device.camera_profile_manager import camera_supports_line_rate
+from src.COMMON.camera_role_mapping import (
+    camera_mapping_shared_inner_bead,
+    format_camera_role_mapping,
+    get_authoritative_camera_role_mapping,
+    validate_connected_camera_serials,
+    validate_camera_role_mapping,
+)
 
 
 @dataclass
@@ -26,6 +33,22 @@ class ArenaCameraManager:
         self.arena_available = False
         self.current_settings_by_serial = {}
         self.streaming_serials = set()
+        self.authoritative_camera_mapping = get_authoritative_camera_role_mapping(
+            Path(__file__).resolve().parents[2]
+        )
+        self.shared_inner_bead = camera_mapping_shared_inner_bead(
+            Path(__file__).resolve().parents[2]
+        )
+        self.camera_mapping_validation = validate_camera_role_mapping(
+            self.authoritative_camera_mapping,
+            shared_inner_bead=self.shared_inner_bead,
+        )
+        if not self.camera_mapping_validation["valid"]:
+            raise RuntimeError(
+                "Invalid camera role-to-serial mapping: "
+                + "; ".join(self.camera_mapping_validation["errors"])
+            )
+        self.last_presence_validation = None
         self.allowed_camera_serials = self._load_allowed_camera_serials()
 
         try:
@@ -38,37 +61,22 @@ class ArenaCameraManager:
             self.arena_available = False
 
     def _load_allowed_camera_serials(self):
-        """Return the exact Lucid camera serials allowed on the Device Camera tab.
-
-        Both Lucid line-scan cameras and Teledyne laser profilers are GigE Vision
-        devices. Arena can therefore enumerate the laser profilers too. Opening
-        every enumerated GigE device is unsafe because the Sapera-controlled
-        lasers may reject Arena control with GC_ERR_ACCESS_DENIED.
-
-        The camera role serials in .env are the source of truth. An optional
-        DEVICE_CAMERA_ALLOWED_SERIALS comma-separated value can override them.
-        """
+        """Return the machine-authoritative Lucid camera serial allow-list."""
         explicit = str(os.getenv("DEVICE_CAMERA_ALLOWED_SERIALS", "")).strip()
         if explicit:
             serials = {item.strip() for item in explicit.split(",") if item.strip()}
         else:
-            defaults = {
-                "CAM_SIDEWALL1_SERIAL": "254901432",
-                "CAM_SIDEWALL2_SERIAL": "254901431",
-                "CAM_TREAD_SERIAL": "254901430",
-                "CAM_INNERWALL_SERIAL": "254901428",
-                "CAM_BEAD_SERIAL": "254901428",
-            }
             serials = {
-                str(os.getenv(key, default)).strip()
-                for key, default in defaults.items()
-                if str(os.getenv(key, default)).strip()
+                serial
+                for serial in self.authoritative_camera_mapping.values()
+                if str(serial).strip()
             }
 
         print(
-            "[ARENA] Device Camera allowed serials: "
-            + ", ".join(sorted(serials))
+            "[ARENA] Device Camera role map: "
+            + format_camera_role_mapping(self.authoritative_camera_mapping)
         )
+        print("[ARENA] Device Camera allowed serials: " + ", ".join(sorted(serials)))
         return serials
 
     @staticmethod
@@ -211,15 +219,36 @@ class ArenaCameraManager:
                 + ", ".join(sorted(set(skipped_non_camera)))
             )
 
-        discovered_serials = {item.serial for item in camera_list}
-        missing = sorted(self.allowed_camera_serials - discovered_serials)
-        if missing:
+        connected_serials = {
+            item.serial for item in camera_list if item.status == "Connected"
+        }
+        self.last_presence_validation = validate_connected_camera_serials(
+            self.authoritative_camera_mapping,
+            connected_serials,
+            shared_inner_bead=self.shared_inner_bead,
+        )
+        for warning in self.last_presence_validation["warnings"]:
+            print(f"[ARENA][WARNING] {warning}")
+        if not self.last_presence_validation["valid"]:
             print(
-                "[ARENA] Configured camera serials not discovered/opened: "
-                + ", ".join(missing)
+                "[ARENA][BLOCK] Camera presence/role preflight failed: "
+                + "; ".join(self.last_presence_validation["errors"])
             )
 
         return camera_list
+
+    def assert_expected_camera_presence(self):
+        """Raise when the latest refresh did not open every expected physical camera."""
+        if self.last_presence_validation is None:
+            raise RuntimeError(
+                "Camera presence has not been validated. Run refresh_cameras() first."
+            )
+        if not self.last_presence_validation["valid"]:
+            raise RuntimeError(
+                "Camera presence/role preflight failed: "
+                + "; ".join(self.last_presence_validation["errors"])
+            )
+        return dict(self.last_presence_validation)
 
     def get_device(self, serial: str):
         return self.devices.get(str(serial))

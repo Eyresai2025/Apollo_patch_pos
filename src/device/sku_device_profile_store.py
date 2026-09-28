@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.COMMON.repositories import DeviceProfileRepository
+from src.COMMON.camera_geometry_contract import (
+    validate_camera_profile_geometry,
+    format_camera_geometry_validation,
+)
 
 
 def _json_safe(value: Any) -> Any:
@@ -106,6 +110,22 @@ class SKUDeviceProfileStore:
         profile["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         cameras = profile.get("cameras", {})
+
+        # AP-021: fail before JSON/DB persistence when the profile contains a
+        # geometry combination that the production 4K camera contract
+        # cannot support. Device page catches this ValueError and shows it to
+        # the operator.
+        geometry_check = validate_camera_profile_geometry(
+            cameras,
+            project_root=Path(__file__).resolve().parents[2],
+            require_all_roles=False,
+        )
+        if not geometry_check["valid"]:
+            raise ValueError(
+                "Camera profile geometry validation failed: "
+                + format_camera_geometry_validation(geometry_check)
+            )
+
         inner = cameras.get("inner", cameras.get("innerwall", {}))
         bead = cameras.get("bead", {})
         inner_serial = str(inner.get("serial", "")).strip()

@@ -75,6 +75,22 @@ from src.COMMON.full_hardware_check import (
     get_hardware_state,
     ensure_plc_client_connected,
     plc_io_guard,
+    release_hardware_state_resources,
+)
+from src.COMMON.hardware_resource_manager import (
+    ALL_HARDWARE_RESOURCES,
+    RESOURCE_CAMERAS,
+    RESOURCE_LASERS,
+    OWNER_SYSTEM_READY,
+    OWNER_LIVE,
+    OWNER_DEVICE,
+    OWNER_CAPTURE,
+    OWNER_NEW_SKU,
+    HardwareResourceBusyError,
+    SingleInstanceGuard,
+    format_hardware_conflicts,
+    format_hardware_ownership,
+    get_hardware_resource_manager,
 )
 from src.COMMON.component_health_service import ComponentHealthService
 from src.UI.component_health_ui import apply_component_health_to_gui
@@ -96,6 +112,19 @@ from src.COMMON.live_result_state import (
 )
 from src.Pages.recipe_management_page import RecipeManagementPage
 from src.COMMON.plc_result_sender import send_tyre_result_to_plc
+from src.COMMON.inspection_failure_policy import (
+    INSPECTION_ERROR_LABEL,
+    build_plc_hold_status,
+    evaluate_inspection_result,
+    format_inspection_hold,
+)
+from src.COMMON.cycle_journal import (
+    acknowledge_interrupted_cycles,
+    discover_interrupted_cycles,
+    format_interrupted_cycles,
+    mark_finalized_from_result,
+    record_result_dispatch,
+)
 from src.Pages.device_page import DevicePage
 from src.UI.live_result_ui import (
     create_tyre_result_summary_widget,
@@ -471,6 +500,9 @@ class MainWindow(QMainWindow):
         self.is_continuous_running = False
         self._continuous_stop_requested = False
         self._continuous_stop_poll_attempts = 0
+        # AP-105: one process-local authority coordinates PLC/camera/laser
+        # ownership across Test Mode, Live, Device, Capture and New SKU.
+        self.hardware_resource_manager = get_hardware_resource_manager()
         
         self.side_order = [
             ("sidewall1", "Side Wall 1"),
@@ -1515,27 +1547,36 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Camera Error", "Cameras not initialized.")
             return
 
+        if deployment and CAMERA_CAPTURE_ENABLED:
+            if not self._acquire_shared_ready_owner(OWNER_LIVE, "Live Inspection"):
+                return
+
         active_sides = get_active_inspection_sides()
         capture_sides = list(active_sides)
 
         self._continuous_stop_requested = False
         self._continuous_stop_poll_attempts = 0
 
-        self.continuous_worker = start_continuous_cycle(
-            media_root=MEDIA_PATH,
-            sku_name=sku_name,
-            tyre_name=tyre_name,
-            multi_camera_manager=self.multi_cam,
-            barcode=barcode,
-            min_capture_interval=2.0,
-            seg_model_a_path=MAIN_SEG_MODEL_PATH,
-            seg_model_b_path=MAIN_SEG_MODEL_PATH,
-            r_detector_path=MAIN_R_DETECTOR_PATH,
-            device="cuda" if TORCH_GPU_OK else "cpu",
-            auto_preload=True,
-            sides_to_run=active_sides,
-            capture_sides=capture_sides,
-        )
+        try:
+            self.continuous_worker = start_continuous_cycle(
+                media_root=MEDIA_PATH,
+                sku_name=sku_name,
+                tyre_name=tyre_name,
+                multi_camera_manager=self.multi_cam,
+                barcode=barcode,
+                min_capture_interval=2.0,
+                seg_model_a_path=MAIN_SEG_MODEL_PATH,
+                seg_model_b_path=MAIN_SEG_MODEL_PATH,
+                r_detector_path=MAIN_R_DETECTOR_PATH,
+                device="cuda" if TORCH_GPU_OK else "cpu",
+                auto_preload=True,
+                sides_to_run=active_sides,
+                capture_sides=capture_sides,
+            )
+        except Exception:
+            if deployment and CAMERA_CAPTURE_ENABLED:
+                self._restore_shared_ready_owner(OWNER_LIVE)
+            raise
 
         def on_ready_for_inspection(message):
             if self._continuous_stop_requested:
@@ -1570,12 +1611,18 @@ class MainWindow(QMainWindow):
             lambda err: logger.error(f"Continuous error: {err}")
         )
 
-        self.thread_manager.start_thread(
-            "continuous_cycle",
-            self.continuous_worker,
-            on_finished=self._on_continuous_worker_finished,
-            on_error=self._on_continuous_worker_error,
-        )
+        try:
+            self.thread_manager.start_thread(
+                "continuous_cycle",
+                self.continuous_worker,
+                on_finished=self._on_continuous_worker_finished,
+                on_error=self._on_continuous_worker_error,
+            )
+        except Exception:
+            if deployment and CAMERA_CAPTURE_ENABLED:
+                self._restore_shared_ready_owner(OWNER_LIVE)
+            self.continuous_worker = None
+            raise
 
         self.is_continuous_running = True
         self._set_stop_inspection_button_state(running=True)
@@ -1671,6 +1718,8 @@ class MainWindow(QMainWindow):
     def _on_continuous_worker_finished(self):
         """Update GUI after the worker has emitted finished."""
         self.is_continuous_running = False
+        if deployment and CAMERA_CAPTURE_ENABLED:
+            self._restore_shared_ready_owner(OWNER_LIVE)
         self._set_stop_inspection_button_state(running=False)
 
         set_live_progress(
@@ -1747,6 +1796,106 @@ class MainWindow(QMainWindow):
             "role": role,
         }
 
+    def _record_cycle_result_dispatch(
+        self,
+        result,
+        summary,
+        plc_status,
+        *,
+        inspection_hold: bool,
+    ) -> None:
+        """Best-effort AP-107 journal boundary after PLC/HOLD decision."""
+        try:
+            record_result_dispatch(
+                result if isinstance(result, dict) else {},
+                summary if isinstance(summary, dict) else {},
+                plc_status if isinstance(plc_status, dict) else {},
+                inspection_hold=bool(inspection_hold),
+            )
+        except Exception:
+            # Never change the already-made PLC/HOLD decision because journal
+            # persistence failed. The error is visible in structured logs and
+            # the active journal remains available for recovery.
+            logger.exception(
+                "Cycle journal result-dispatch update failed",
+                extra={
+                    "event_code": "CYCLE_JOURNAL_DISPATCH_UPDATE_FAILED",
+                    "error_code": "JOURNAL-107-002",
+                    "cycle_id": (result or {}).get("cycle_id", "-")
+                    if isinstance(result, dict) else "-",
+                },
+            )
+
+    def _finalize_result_for_plc_and_ui(self, result, *, total_zones):
+        """Apply AP-048 result policy before any PLC result pulse is considered."""
+        result_payload = result if isinstance(result, dict) else {}
+        policy = evaluate_inspection_result(
+            result_payload,
+            required_sides=(
+                result_payload.get("active_sides")
+                or get_active_inspection_sides()
+            ),
+        )
+
+        if policy.get("hold"):
+            hold_message = format_inspection_hold(policy)
+            # IMPORTANT: do not call send_tyre_result_to_plc() for an AI/system
+            # failure. The current sender maps INVALID/FAILED to the tyre REJECT
+            # pulse, which would incorrectly make a system failure look like a
+            # genuine detected defect. HOLD intentionally withholds both normal
+            # ACCEPT and REJECT result pulses.
+            plc_status = build_plc_hold_status(policy)
+            summary = {
+                "final_result": INSPECTION_ERROR_LABEL,
+                "inspection_state": "HOLD",
+                "failed_sides": list(policy.get("failed_sides") or []),
+                "message": hold_message,
+            }
+            set_live_result_failed(hold_message)
+            set_live_result_plc_output(plc_status.get("display", "HOLD - Not Sent"))
+            apply_tyre_result_to_gui(self)
+            logger.error(
+                "Normal PLC result withheld because inspection is on HOLD",
+                extra={
+                    "event_code": "AI_INSPECTION_HOLD_PLC_BLOCKED",
+                    "error_code": "AI-048",
+                    "cycle_id": (result or {}).get("cycle_id", "-"),
+                    "tyre_id": (result or {}).get("tyre_name", "-"),
+                    "sku_name": (result or {}).get("sku_name", "-"),
+                    "status": "HOLD",
+                    "details": {
+                        "failed_sides": policy.get("failed_sides", []),
+                        "reason": policy.get("reason", ""),
+                        "plc_policy": policy.get("plc_policy"),
+                    },
+                },
+            )
+            self._record_cycle_result_dispatch(
+                result,
+                summary,
+                plc_status,
+                inspection_hold=True,
+            )
+            return summary, plc_status, True
+
+        summary = update_live_result_from_cycle_result(
+            result,
+            total_zones=total_zones,
+        )
+        plc_status = send_tyre_result_to_plc(
+            summary.get("final_result", "WAITING"),
+            env_path=ENV_PATH,
+        )
+        set_live_result_plc_output(plc_status.get("display", "Not Sent"))
+        apply_tyre_result_to_gui(self)
+        self._record_cycle_result_dispatch(
+            result,
+            summary,
+            plc_status,
+            inspection_hold=False,
+        )
+        return summary, plc_status, False
+
     def _queue_final_inspection_save(self, result, summary, plc_status):
         """Finalize the existing AI-stage record with RBAC and PLC context."""
         if not isinstance(result, dict):
@@ -1767,7 +1916,9 @@ class MainWindow(QMainWindow):
             try:
                 # Wait until camera capture, FFC, local image saving, AI and
                 # visualization generation are completely idle. The PLC result
-                # has already been sent before this function is queued.
+                # decision has already been completed before this is queued: a
+                # normal tyre result was sent, or AP-048 intentionally withheld
+                # both result pulses because the inspection is on HOLD.
                 with database_activity(timeout=None) as acquired:
                     if not acquired:
                         raise RuntimeError("Database activity slot was not acquired")
@@ -1779,6 +1930,25 @@ class MainWindow(QMainWindow):
                         recipe=recipe_payload,
                         lifecycle_status="COMPLETED",
                         store_images=False,
+                    )
+                try:
+                    mark_finalized_from_result(
+                        result_payload,
+                        db_status=response.get("status"),
+                        final_result=final_value,
+                        plc_status=plc_payload,
+                    )
+                except Exception:
+                    # Leave the journal active if final journal persistence
+                    # fails. A later Apollo startup will surface it for manual
+                    # recovery rather than silently claiming FINALIZED.
+                    logger.exception(
+                        "Cycle journal finalization update failed",
+                        extra={
+                            "event_code": "CYCLE_JOURNAL_FINALIZE_UPDATE_FAILED",
+                            "error_code": "JOURNAL-107-003",
+                            "cycle_id": cycle_id,
+                        },
                     )
                 logger.info(
                     "Inspection record finalized after PLC result",
@@ -1817,33 +1987,40 @@ class MainWindow(QMainWindow):
         cycle_id = result.get('cycle_id', 'Unknown')
         final_label = result.get('final_label', 'Unknown')
 
-        set_live_progress(
-            phase="COMPLETED",
-            active_zone="All Zones",
-            images_captured=len(self.side_order),
-            total_images=len(self.side_order),
-            message=f"Cycle completed: {final_label}",
-        )
-        apply_live_progress_to_gui(self)
-
-        summary = update_live_result_from_cycle_result(
+        summary, plc_status, inspection_hold = self._finalize_result_for_plc_and_ui(
             result,
             total_zones=len(self.side_order),
         )
 
-        plc_status = send_tyre_result_to_plc(
-            summary.get("final_result", "WAITING"),
-            env_path=ENV_PATH,
-        )
-
-        set_live_result_plc_output(plc_status.get("display", "Not Sent"))
-        apply_tyre_result_to_gui(self)
+        if inspection_hold:
+            hold_message = str(summary.get("message") or "Inspection placed on HOLD")
+            set_live_progress(
+                phase="FAILED",
+                active_zone="-",
+                images_captured=len(self.side_order),
+                total_images=len(self.side_order),
+                message=hold_message,
+            )
+        else:
+            set_live_progress(
+                phase="COMPLETED",
+                active_zone="All Zones",
+                images_captured=len(self.side_order),
+                total_images=len(self.side_order),
+                message=f"Cycle completed: {final_label}",
+            )
+        apply_live_progress_to_gui(self)
         self._queue_final_inspection_save(result, summary, plc_status)
 
         completed_barcode = result.get("barcode") or "-"
-        self.statusBar().showMessage(
-            f"✅ {completed_barcode} | {cycle_id} | Result: {final_label}"
-        )
+        if inspection_hold:
+            self.statusBar().showMessage(
+                f"⚠ {completed_barcode} | {cycle_id} | HOLD - AI/system inspection error"
+            )
+        else:
+            self.statusBar().showMessage(
+                f"✅ {completed_barcode} | {cycle_id} | Result: {final_label}"
+            )
         self.update_label_async()
 
         cycle_output_dir = (
@@ -2050,27 +2227,28 @@ class MainWindow(QMainWindow):
             except Exception:
                 self.statusBar().showMessage("Inspection completed")
 
-            set_live_progress(
-                phase="COMPLETED",
-                active_zone="All Zones",
-                images_captured=len(get_active_inspection_sides()),
-                total_images=len(get_active_inspection_sides()),
-                message="PatchCore inspection completed",
-            )
-            apply_live_progress_to_gui(self)
-
-            summary = update_live_result_from_cycle_result(
+            summary, plc_status, inspection_hold = self._finalize_result_for_plc_and_ui(
                 result,
                 total_zones=len(get_active_inspection_sides()),
             )
 
-            plc_status = send_tyre_result_to_plc(
-                summary.get("final_result", "WAITING"),
-                env_path=ENV_PATH,
-            )
-
-            set_live_result_plc_output(plc_status.get("display", "Not Sent"))
-            apply_tyre_result_to_gui(self)
+            if inspection_hold:
+                set_live_progress(
+                    phase="FAILED",
+                    active_zone="-",
+                    images_captured=len(get_active_inspection_sides()),
+                    total_images=len(get_active_inspection_sides()),
+                    message=str(summary.get("message") or "Inspection placed on HOLD"),
+                )
+            else:
+                set_live_progress(
+                    phase="COMPLETED",
+                    active_zone="All Zones",
+                    images_captured=len(get_active_inspection_sides()),
+                    total_images=len(get_active_inspection_sides()),
+                    message="PatchCore inspection completed",
+                )
+            apply_live_progress_to_gui(self)
             self._queue_final_inspection_save(result, summary, plc_status)
 
             self.update_label_async()
@@ -2156,6 +2334,19 @@ class MainWindow(QMainWindow):
                 "operator": "",
             }
 
+        if deployment:
+            if not is_hardware_ready():
+                QMessageBox.warning(
+                    self,
+                    "Full Hardware Check Required",
+                    "Run the Full Hardware Check before opening the New SKU hardware workflow.",
+                )
+                return
+            if not self._release_current_page_hardware_before_switch(OWNER_NEW_SKU):
+                return
+            if not self._acquire_shared_ready_owner(OWNER_NEW_SKU, "New SKU"):
+                return
+
         # Get the already-connected PLC client from Test Mode hardware check
         hardware_state = get_hardware_state()
         shared_plc_client = hardware_state.get("plc_client")
@@ -2180,17 +2371,22 @@ class MainWindow(QMainWindow):
 
         save_root = os.path.join(MEDIA_PATH, "NewSKU_Captures")
 
-        self.new_sku_capture_page = NewSKUPage(
-            media_path=MEDIA_PATH,
-            raw_dir=RAW_IMAGE_DIR,
-            save_root_dir=save_root,
-            meta_collection="New SKU",
-            gridfs_bucket="fs",
-            sku_meta=sku_meta,
-            on_close=self.handle_back_to_dashboard,
-            plc_client=shared_plc_client,   # important
-            multi_camera_manager=shared_multi_cam,
-        )
+        try:
+            self.new_sku_capture_page = NewSKUPage(
+                media_path=MEDIA_PATH,
+                raw_dir=RAW_IMAGE_DIR,
+                save_root_dir=save_root,
+                meta_collection="New SKU",
+                gridfs_bucket="fs",
+                sku_meta=sku_meta,
+                on_close=self.handle_back_to_dashboard,
+                plc_client=shared_plc_client,   # important
+                multi_camera_manager=shared_multi_cam,
+            )
+        except Exception:
+            if deployment:
+                self._restore_shared_ready_owner(OWNER_NEW_SKU)
+            raise
 
         self.content_stack.addWidget(self.new_sku_capture_page)
         self.content_stack.setCurrentWidget(self.new_sku_capture_page)
@@ -2661,24 +2857,35 @@ class MainWindow(QMainWindow):
             )
 
     def _on_content_stack_changed(self, index):
-        """Release page-owned hardware/processes when navigating away.
-
-        This does not touch Live inspection resources.  It only closes tools
-        owned by the page being left, preventing a hidden Capture-page Sapera
-        runner from retaining exclusive ownership of a Z-Trak laser.
-        """
+        """Release page-owned hardware/processes when navigating away."""
         try:
             new_widget = self.content_stack.widget(index)
             old_widget = getattr(self, "_last_stack_widget", None)
 
             if old_widget is not None and old_widget is not new_widget:
+                if old_widget is getattr(self, "new_sku_capture_page", None):
+                    if not self._release_new_sku_page_ownership():
+                        # A New-SKU capture owns the shared PLC/cameras until its
+                        # two-set capture finishes. Do not hide it and then let a
+                        # different page accidentally assume the hardware is free.
+                        QMessageBox.warning(
+                            self,
+                            "New SKU Capture Active",
+                            "The New SKU camera capture is still running. Wait for it "
+                            "to finish before leaving this page.",
+                        )
+                        QTimer.singleShot(0, lambda w=old_widget: self.content_stack.setCurrentWidget(w))
+                        return
+
                 if old_widget is getattr(self, "device_page", None):
                     cleanup = getattr(old_widget, "cleanup_device_page", None)
                     if callable(cleanup):
                         cleanup(destroy_devices=True)
+                    self._hardware_resources().release(OWNER_DEVICE)
 
                 if old_widget is getattr(self, "capture_settings_page", None):
                     self._shutdown_capture_settings_page("page_navigation")
+                    self._hardware_resources().release(OWNER_CAPTURE)
 
             self._last_stack_widget = new_widget
 
@@ -2697,6 +2904,7 @@ class MainWindow(QMainWindow):
             if getattr(self, "device_page", None) is not None:
                 if hasattr(self.device_page, "cleanup_device_page"):
                     self.device_page.cleanup_device_page(destroy_devices=True)
+            self._hardware_resources().release(OWNER_DEVICE)
         except Exception as e:
             logger.warning(f"[DEVICE PAGE] back cleanup failed: {e}")
 
@@ -2771,6 +2979,165 @@ class MainWindow(QMainWindow):
         )
         self.sign_out_requested.emit()
 
+    def _hardware_resources(self):
+        return getattr(
+            self,
+            "hardware_resource_manager",
+            get_hardware_resource_manager(),
+        )
+
+    def _show_hardware_resource_busy(self, action: str, conflicts) -> None:
+        detail = format_hardware_conflicts(dict(conflicts or {}))
+        QMessageBox.warning(
+            self,
+            "Hardware Resources Busy",
+            f"{action} cannot use the machine hardware right now.\n\n"
+            f"{detail}\n\n"
+            "Stop or leave the current hardware feature before continuing.",
+        )
+        self.statusBar().showMessage(
+            f"Hardware ownership blocked {action}: {detail}"
+        )
+
+    def _release_new_sku_page_ownership(self) -> bool:
+        page = getattr(self, "new_sku_capture_page", None)
+        if page is not None and bool(getattr(page, "capture_in_progress", False)):
+            return False
+        resources = self._hardware_resources()
+        if resources.owned_by(OWNER_NEW_SKU, ALL_HARDWARE_RESOURCES):
+            try:
+                resources.transfer(
+                    OWNER_NEW_SKU,
+                    OWNER_SYSTEM_READY,
+                    ALL_HARDWARE_RESOURCES,
+                )
+            except Exception:
+                resources.release(OWNER_NEW_SKU)
+        return True
+
+    def _release_current_page_hardware_before_switch(self, target_owner: str) -> bool:
+        """Clean the visible hardware page before a different owner acquires it."""
+        current = self.content_stack.currentWidget() if self.content_stack else None
+
+        if current is getattr(self, "new_sku_capture_page", None) and target_owner != OWNER_NEW_SKU:
+            if not self._release_new_sku_page_ownership():
+                QMessageBox.warning(
+                    self,
+                    "New SKU Capture Active",
+                    "Wait for the current New SKU camera capture to finish before "
+                    "opening another hardware feature.",
+                )
+                return False
+
+        if current is getattr(self, "device_page", None) and target_owner != OWNER_DEVICE:
+            try:
+                current.cleanup_device_page(destroy_devices=True)
+            except Exception as exc:
+                logger.warning(f"[AP-105] Device cleanup before ownership switch failed: {exc}")
+            self._hardware_resources().release(OWNER_DEVICE)
+
+        if current is getattr(self, "capture_settings_page", None) and target_owner != OWNER_CAPTURE:
+            self._shutdown_capture_settings_page("hardware_owner_switch")
+            self._hardware_resources().release(OWNER_CAPTURE)
+
+        return True
+
+    def _prepare_direct_hardware_page(self, owner: str, resources_requested, action: str) -> bool:
+        """Reserve direct-open hardware pages (Device/Capture) safely."""
+        if not self._release_current_page_hardware_before_switch(owner):
+            return False
+
+        resources = self._hardware_resources()
+        requested = tuple(resources_requested)
+        if resources.owned_by(owner, requested):
+            return True
+
+        conflicts = resources.conflicts(owner, requested)
+        if conflicts and set(conflicts.values()) == {OWNER_SYSTEM_READY}:
+            # Device/Capture open their own Arena/Sapera handles. Close the
+            # Test-Mode retained shared manager first and intentionally require a
+            # fresh Full Hardware Check before the next Live/New-SKU session.
+            release_hardware_state_resources()
+            self.multi_cam = None
+            globals()["multi_cam"] = None
+            globals()["plc_client"] = None
+            self.statusBar().showMessage(
+                "Hardware readiness released for configuration. Run Full Hardware Check again before Live."
+            )
+            conflicts = resources.conflicts(owner, requested)
+
+        if conflicts:
+            self._show_hardware_resource_busy(action, conflicts)
+            return False
+
+        try:
+            resources.acquire(owner, requested)
+            logger.info(
+                "Hardware resources acquired",
+                extra={
+                    "event_code": "HARDWARE_OWNER_ACQUIRED",
+                    "operation": action,
+                    "details": {
+                        "owner": owner,
+                        "ownership": format_hardware_ownership(resources.snapshot()),
+                    },
+                },
+            )
+            return True
+        except HardwareResourceBusyError as exc:
+            self._show_hardware_resource_busy(action, exc.conflicts)
+            return False
+
+    def _acquire_shared_ready_owner(self, owner: str, action: str) -> bool:
+        """Transfer the Test-Mode retained hardware to Live or New SKU."""
+        resources = self._hardware_resources()
+        if resources.owned_by(owner, ALL_HARDWARE_RESOURCES):
+            return True
+
+        conflicts = resources.conflicts(owner, ALL_HARDWARE_RESOURCES)
+        if conflicts and set(conflicts.values()) == {OWNER_SYSTEM_READY}:
+            try:
+                resources.transfer(
+                    OWNER_SYSTEM_READY,
+                    owner,
+                    ALL_HARDWARE_RESOURCES,
+                )
+                return True
+            except HardwareResourceBusyError as exc:
+                conflicts = exc.conflicts
+
+        # Compatibility for a hardware check completed before this module was
+        # introduced in a long-running development process. A fresh application
+        # launch will normally use SYSTEM_READY ownership instead.
+        if not conflicts and is_hardware_ready():
+            try:
+                resources.acquire(owner, ALL_HARDWARE_RESOURCES)
+                return True
+            except HardwareResourceBusyError as exc:
+                conflicts = exc.conflicts
+
+        self._show_hardware_resource_busy(action, conflicts or resources.snapshot())
+        return False
+
+    def _restore_shared_ready_owner(self, owner: str) -> None:
+        resources = self._hardware_resources()
+        if not resources.owned_by(owner, ALL_HARDWARE_RESOURCES):
+            resources.release(owner)
+            return
+        try:
+            resources.transfer(
+                owner,
+                OWNER_SYSTEM_READY,
+                ALL_HARDWARE_RESOURCES,
+            )
+        except Exception as exc:
+            logger.warning(f"[AP-105] Hardware ownership restore failed for {owner}: {exc}")
+            resources.release(owner)
+
+    def _new_sku_capture_is_active(self) -> bool:
+        page = getattr(self, "new_sku_capture_page", None)
+        return bool(page is not None and getattr(page, "capture_in_progress", False))
+
     def _inspection_is_active(self) -> bool:
         """Return True while a live or continuous inspection worker is running."""
         if bool(getattr(self, "is_continuous_running", False)):
@@ -2811,6 +3178,14 @@ class MainWindow(QMainWindow):
                 "Inspection Active",
                 "Cannot sign out while an inspection cycle is active.\n\n"
                 "Use the Stop Inspection button and wait until Live reports STOPPED.",
+            )
+            return
+        if self._new_sku_capture_is_active():
+            QMessageBox.warning(
+                self,
+                "New SKU Capture Active",
+                "Cannot sign out while the New SKU camera capture is active.\n\n"
+                "Wait for the current two-set capture to finish first.",
             )
             return
 
@@ -3678,6 +4053,12 @@ class MainWindow(QMainWindow):
     @permission_required(Permission.CAPTURE_CONFIGURE)
     def open_capture_settings_page(self):
         try:
+            if not self._prepare_direct_hardware_page(
+                OWNER_CAPTURE,
+                ALL_HARDWARE_RESOURCES,
+                "Capture",
+            ):
+                return
             # Stop Axis Status refresh if it is running
             try:
                 if getattr(self, "axis_status_page", None) is not None:
@@ -3698,6 +4079,7 @@ class MainWindow(QMainWindow):
                 self.back_btn.setVisible(True)
 
         except Exception as e:
+            self._hardware_resources().release(OWNER_CAPTURE)
             QMessageBox.critical(
                 self,
                 "Capture Settings Error",
@@ -3706,6 +4088,12 @@ class MainWindow(QMainWindow):
     @permission_required(Permission.DEVICE_CONFIGURE)
     def open_device_page(self):
         try:
+            if not self._prepare_direct_hardware_page(
+                OWNER_DEVICE,
+                (RESOURCE_CAMERAS, RESOURCE_LASERS),
+                "Device",
+            ):
+                return
             # Stop axis status refresh if it was running
             try:
                 if getattr(self, "axis_status_page", None) is not None:
@@ -3726,6 +4114,7 @@ class MainWindow(QMainWindow):
                 self.back_btn.setVisible(True)
 
         except Exception as e:
+            self._hardware_resources().release(OWNER_DEVICE)
             QMessageBox.critical(
                 self,
                 "Device Page Error",
@@ -3864,6 +4253,14 @@ class MainWindow(QMainWindow):
                 "Use the Stop Inspection button and wait until Live reports STOPPED.",
             )
             return
+        if self._new_sku_capture_is_active():
+            QMessageBox.warning(
+                self,
+                "New SKU Capture Active",
+                "Cannot exit while the New SKU camera capture is active.\n\n"
+                "Wait for the current two-set capture to finish first.",
+            )
+            return
 
         reply = QMessageBox.question(
             self,
@@ -3916,6 +4313,15 @@ class MainWindow(QMainWindow):
                 )
                 event.ignore()
                 return
+            if self._new_sku_capture_is_active():
+                QMessageBox.warning(
+                    self,
+                    "New SKU Capture Active",
+                    "Cannot exit while the New SKU camera capture is active.\n\n"
+                    "Wait for the current two-set capture to finish first.",
+                )
+                event.ignore()
+                return
 
             reply = QMessageBox.question(
                 self,
@@ -3965,6 +4371,13 @@ class MainWindow(QMainWindow):
                         self.device_page.cleanup_device_page(destroy_devices=True)
             except Exception as e:
                 logger.warning(f"[DEVICE PAGE] close cleanup failed: {e}")
+
+            # AP-105: release any page/session lease owned by this MainWindow.
+            self._hardware_resources().release(OWNER_DEVICE)
+            self._hardware_resources().release(OWNER_CAPTURE)
+            self._release_new_sku_page_ownership()
+            if not self._inspection_is_active():
+                self._restore_shared_ready_owner(OWNER_LIVE)
 
             for timer_name in (
                 "update_timer",
@@ -4046,12 +4459,20 @@ def cleanup_camera_resources():
     global multi_cam
     logger.info("Cleaning up resources...")
     try:
+        release_hardware_state_resources()
+    except Exception as e:
+        logger.warning(f"Hardware-state cleanup warning: {e}")
+    try:
         if multi_cam is not None:
             multi_cam.close_all()
             multi_cam = None
             logger.info("Camera system closed successfully.")
     except Exception as e:
         logger.error(f"Error during camera cleanup: {e}")
+    finally:
+        manager = get_hardware_resource_manager()
+        for owner in (OWNER_LIVE, OWNER_DEVICE, OWNER_CAPTURE, OWNER_NEW_SKU):
+            manager.release(owner)
 
 def signal_handler(signum, frame):
     """Handle system signals for graceful shutdown"""
@@ -4158,6 +4579,80 @@ class ApolloApplicationController:
         finally:
             self._login_in_progress = False
 
+    def _review_interrupted_cycles_before_main_window(
+        self,
+        session: SessionContext,
+    ) -> None:
+        """Surface unfinished AP-107 journals before normal application use."""
+        try:
+            records = discover_interrupted_cycles(MEDIA_PATH)
+        except Exception:
+            logger.exception(
+                "Cycle journal startup recovery scan failed",
+                extra={
+                    "event_code": "CYCLE_JOURNAL_RECOVERY_SCAN_FAILED",
+                    "error_code": "JOURNAL-107-004",
+                },
+            )
+            return
+
+        if not records:
+            return
+
+        logger.warning(
+            "Interrupted inspection journal(s) detected at startup",
+            extra={
+                "event_code": "CYCLE_JOURNAL_INTERRUPTED_FOUND",
+                "error_code": "JOURNAL-107-001",
+                "user_id": session.user.user_id,
+                "status": "HOLD",
+                "details": {
+                    "count": len(records),
+                    "cycles": [
+                        {
+                            "cycle_id": item.get("cycle_id"),
+                            "sku_name": item.get("sku_name"),
+                            "barcode": item.get("barcode"),
+                            "last_state": item.get("last_state_before_interruption"),
+                            "plc_result_sent": item.get("plc_result_sent"),
+                        }
+                        for item in records[:20]
+                    ],
+                },
+            },
+        )
+
+        box = QMessageBox()
+        box.setWindowTitle("Interrupted Inspection Recovery")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(
+            "Apollo found inspection cycle(s) that were not finalized before "
+            "the previous application session ended."
+        )
+        box.setInformativeText(format_interrupted_cycles(records))
+        acknowledge_btn = box.addButton("Acknowledge", QMessageBox.AcceptRole)
+        later_btn = box.addButton("Remind Me Later", QMessageBox.RejectRole)
+        box.setDefaultButton(later_btn)
+        box.exec_()
+
+        if box.clickedButton() is acknowledge_btn:
+            acknowledged = acknowledge_interrupted_cycles(
+                records,
+                operator=session.user.username,
+            )
+            logger.info(
+                "Interrupted inspection recovery acknowledged",
+                extra={
+                    "event_code": "CYCLE_JOURNAL_RECOVERY_ACKNOWLEDGED",
+                    "user_id": session.user.user_id,
+                    "status": "ACKNOWLEDGED",
+                    "details": {
+                        "acknowledged": acknowledged,
+                        "detected": len(records),
+                    },
+                },
+            )
+
     def show_main_window(self, session: SessionContext):
         if self._application_exit_requested:
             try:
@@ -4169,6 +4664,7 @@ class ApolloApplicationController:
                 pass
             return
 
+        self._review_interrupted_cycles_before_main_window(session)
         self.main_window = MainWindow(session=session)
         self.main_window.sign_out_requested.connect(self.handle_sign_out)
         self.main_window.application_exit_requested.connect(
@@ -4226,6 +4722,22 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 
+    # AP-105: refuse a second Apollo GUI before login, camera discovery or PLC
+    # access. The Windows named mutex is automatically released on a crash.
+    lock_dir = Path(app_config.paths.runtime_root) / "locks"
+    instance_guard = SingleInstanceGuard(
+        lock_path=lock_dir / "apollo_gui.lock",
+    )
+    if not instance_guard.acquire():
+        QMessageBox.warning(
+            None,
+            "Apollo Already Running",
+            "Another Apollo application instance is already running on this PC.\n\n"
+            "Use the existing Apollo window instead of starting a second process.",
+        )
+        shutdown_logging()
+        return 3
+
     # Install the global Apollo feedback manager before any application window
     # is created. It replaces native Windows tooltips with a compact white
     # tooltip and styles all QMessageBox/QInputDialog instances consistently.
@@ -4239,18 +4751,22 @@ def main():
     controller = ApolloApplicationController(app)
     controller.start()
 
-    return_code = app.exec_()
-
-    cleanup_camera_resources()
-    logger.info(
-        "Apollo application stopped",
-        extra={
-            "event_code": "APPLICATION_STOPPED",
-            "status": "STOPPED",
-        },
-    )
-    shutdown_logging()
-    return return_code
+    try:
+        return_code = app.exec_()
+        cleanup_camera_resources()
+        logger.info(
+            "Apollo application stopped",
+            extra={
+                "event_code": "APPLICATION_STOPPED",
+                "status": "STOPPED",
+            },
+        )
+        shutdown_logging()
+        return return_code
+    finally:
+        # Keep the process guard until camera/PLC cleanup is finished so a new
+        # Apollo process cannot race the old process for hardware on shutdown.
+        instance_guard.release()
 
 if __name__ == "__main__":
     sys.exit(main())

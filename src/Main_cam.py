@@ -6,14 +6,45 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from src.COMMON.structured_logging import get_logger
 logger = get_logger(__name__, component="INSPECTION")
 from src.COMMON.cycle_timing_reporter import save_cycle_timing_report
+from src.COMMON.cycle_timing_sla import (
+    evaluate_cycle_timing_sla_from_env,
+    format_timing_sla_summary,
+)
 from src.COMMON.barcode_context import BarcodeContext, build_barcode_context
+from src.COMMON.camera_failure_recovery import (
+    LIVE_CAMERA_ALARM_CODE,
+    LIVE_CAMERA_ALARM_SOURCE,
+    build_live_camera_failure_alarm,
+    build_live_camera_recovery_targets,
+    format_live_camera_failure,
+)
+from src.COMMON.ai_bundle_preflight import format_ai_bundle_preflight
+from src.COMMON.inspection_failure_policy import (
+    evaluate_inspection_result,
+    format_inspection_hold,
+)
+from src.COMMON.storage_safety import (
+    assert_storage_admission_ready,
+    format_storage_admission,
+)
+from src.COMMON.cycle_journal import (
+    STATE_AI_COMPLETED,
+    STATE_AI_STARTED,
+    STATE_CAPTURED,
+    STATE_IMAGES_SAVED,
+    STATE_TRIGGERED,
+    create_cycle_journal,
+    discard_cycle_journal,
+    mark_cycle_failed,
+    update_cycle_journal,
+)
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Callable
 import traceback
 import numpy as np
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
  
-from src.COMMON.db import save_cycle_metadata
+from src.COMMON.db import save_cycle_metadata, get_alarm_service
 from src.COMMON.inspection_activity_gate import begin_production, end_production
 from src.COMMON.cycle_engine import (
     DEVICE,
@@ -136,10 +167,12 @@ class ContinuousCycleWorker(QObject):
         self.live_laser_service = None
         self._runtimes_preloaded = False
         self._runtimes = None
+        self._ai_bundle_preflight_report: Optional[Dict[str, Any]] = None
         self.is_hardware = (TRIGGER_MODE == "hardware")
        
         self.camera_to_side = get_camera_to_side_map()
         self.side_to_camera = get_side_to_camera_map()
+        self._camera_alarm_service = None
         os.makedirs(self.media_root, exist_ok=True)
    
     @pyqtSlot()
@@ -162,15 +195,39 @@ class ContinuousCycleWorker(QObject):
         self.status_update.emit(f"   Min Interval: {self.min_capture_interval}s")
         self.status_update.emit(f"   Sides: {', '.join(self.sides_to_run)}")
         self.status_update.emit("=" * 50)
+
+        # AP-108: fail closed before model preload/hardware arm if the runtime
+        # media filesystem is unsafe. The same gate runs again before every
+        # barcode/trigger cycle because disk state can change while Live stays open.
+        if not self._require_storage_admission("LIVE_START"):
+            self._is_running = False
+            self.finished.emit()
+            return
        
-        # Load the selected SKU PatchCore model before camera streaming starts.
-        if self.auto_preload and not self._runtimes_preloaded:
+        # AP-042 mandatory AI preflight: Live must have a completely valid and
+        # loaded selected-SKU AI bundle before any camera stream, laser arming or
+        # PLC trigger wait can begin.  auto_preload is retained for API
+        # compatibility, but Live safety always requires this pre-arm load/gate.
+        if not self._runtimes_preloaded:
             try:
+                if not self.auto_preload:
+                    self.status_update.emit(
+                        " AI preflight requires runtime preload before hardware arm; loading now..."
+                    )
                 self._preload_runtimes()
             except Exception as error:
-                message = f"PatchCore preload failed: {error}"
+                message = f"AI bundle preflight failed; Live start blocked: {error}"
                 self.status_update.emit(message)
                 self.error.emit(message)
+                logger.exception(
+                    "AI bundle preflight blocked Live startup",
+                    extra={
+                        "event_code": "AI_BUNDLE_PREFLIGHT_FAILED",
+                        "sku_name": self.sku_name,
+                        "details": {"error": str(error), "sides": list(self.sides_to_run)},
+                        "status": "FAILED",
+                    },
+                )
                 self._is_running = False
                 self.finished.emit()
                 return
@@ -230,8 +287,32 @@ class ContinuousCycleWorker(QObject):
             self.live_laser_service.enabled = False
 
         self.status_update.emit(" Configuring cameras for Live...")
-        self.multi_camera_manager.start_all_streams()
-        self._streams_started = True
+        try:
+            streams_ok = self.multi_camera_manager.start_all_streams()
+            if streams_ok is False:
+                raise RuntimeError(
+                    "Not all configured camera streams reached READY state. "
+                    "Live start is blocked until every required camera is ready."
+                )
+            self._streams_started = True
+            # Recover prior Live-camera alarms only after ALL configured streams
+            # have passed their normal configure/readback/trigger-ready startup.
+            self._recover_live_camera_alarms_after_clean_start()
+        except Exception as camera_start_error:
+            self._raise_live_camera_alarm(
+                side_name="array",
+                reason=str(camera_start_error),
+                stage="LIVE_START",
+                cycle_id="-",
+                barcode=(self.get_current_barcode().raw if self.get_current_barcode() else ""),
+            )
+            message = f"Camera Live startup failed: {camera_start_error}"
+            self.status_update.emit(f" {message}")
+            self.error.emit(message)
+            self._cleanup()
+            self._is_running = False
+            self.finished.emit()
+            return
 
         if self._stop_event.is_set() or self._stopping:
             self._cleanup()
@@ -275,6 +356,13 @@ class ContinuousCycleWorker(QObject):
         previous_result: Optional[Dict[str, Any]] = None
         while not self._stop_event.is_set() and not self._stopping:
             try:
+                # AP-108: storage is checked before requesting/accepting the next
+                # barcode, so an unsafe disk can never progress to Cycle_N reserve
+                # or PLC/camera trigger wait.
+                if not self._require_storage_admission("PRE_CYCLE"):
+                    self._stop_event.set()
+                    break
+
                 barcode_context = self._wait_for_barcode(previous_result)
                 if barcode_context is None:
                     break
@@ -487,7 +575,32 @@ class ContinuousCycleWorker(QObject):
                 media_root=self.media_root,
                 sides_to_run=self.sides_to_run,
             )
-           
+
+            preflight = dict(self._runtimes.get("ai_bundle_preflight") or {})
+            if not preflight.get("valid"):
+                # build_all_runtimes normally raises before this point. Keep a
+                # second explicit guard so future runtime builders cannot bypass
+                # the Live hardware-arm invariant.
+                raise RuntimeError(
+                    "Loaded AI runtime did not provide a valid mandatory preflight report"
+                )
+            self._ai_bundle_preflight_report = preflight
+            self.status_update.emit(
+                " AI bundle preflight PASS: " + format_ai_bundle_preflight(preflight)
+            )
+            logger.info(
+                "AI bundle preflight passed before hardware arm",
+                extra={
+                    "event_code": "AI_BUNDLE_PREFLIGHT_PASSED",
+                    "sku_name": self.sku_name,
+                    "details": {
+                        "sides": list(self.sides_to_run),
+                        "device": preflight.get("device", self.device),
+                    },
+                    "status": "PASS",
+                },
+            )
+
             self._runtimes_preloaded = True
             self.status_update.emit(" Inspection runtime state prepared")
            
@@ -503,6 +616,89 @@ class ContinuousCycleWorker(QObject):
             return self._runtimes
         self._preload_runtimes()
         return self._runtimes
+
+    def _get_live_camera_alarm_service(self):
+        """Lazily resolve the existing AlarmService; never block normal cycles."""
+        if self._camera_alarm_service is None:
+            self._camera_alarm_service = get_alarm_service()
+        return self._camera_alarm_service
+
+    def _raise_live_camera_alarm(
+        self,
+        *,
+        side_name: str,
+        reason: str,
+        stage: str,
+        cycle_id: str = "-",
+        barcode: str = "",
+    ) -> None:
+        """Best-effort persistent alarm. The original camera error always wins."""
+        try:
+            serial = (
+                self.side_to_camera.get(str(side_name).strip().lower(), "")
+                if str(side_name).strip().lower() != "array"
+                else ""
+            )
+            payload = build_live_camera_failure_alarm(
+                side_name=side_name,
+                serial=serial,
+                reason=reason,
+                stage=stage,
+                cycle_id=cycle_id,
+                tyre_id=self.tyre_name,
+                sku_name=self.sku_name,
+                barcode=barcode,
+            )
+            service = self._get_live_camera_alarm_service()
+            service.raise_alarm(**payload)
+            self.status_update.emit(
+                " Camera fail-safe alarm recorded: "
+                + format_live_camera_failure(payload)
+            )
+        except Exception as alarm_error:
+            # Alarm persistence must never mask or replace the actual camera
+            # failure that is already forcing the tyre cycle to stop.
+            logger.exception(
+                "Unable to persist Live camera failure alarm",
+                extra={
+                    "event_code": "LIVE_CAMERA_ALARM_PERSIST_FAILED",
+                    "error_code": LIVE_CAMERA_ALARM_CODE,
+                    "sku_name": self.sku_name,
+                    "tyre_id": self.tyre_name,
+                    "details": {
+                        "side": side_name,
+                        "stage": stage,
+                        "camera_error": reason,
+                        "alarm_error": str(alarm_error),
+                    },
+                },
+            )
+
+    def _recover_live_camera_alarms_after_clean_start(self) -> None:
+        """Recover prior disconnect alarms only after all streams are READY."""
+        try:
+            service = self._get_live_camera_alarm_service()
+            recovered = 0
+            for target in build_live_camera_recovery_targets(self.side_to_camera):
+                document = service.recover_alarm(**target)
+                if document:
+                    recovered += 1
+            if recovered:
+                self.status_update.emit(
+                    f" Camera recovery confirmed; recovered {recovered} Live camera alarm(s)."
+                )
+        except Exception as alarm_error:
+            # A database/alarm issue must not make healthy cameras unavailable.
+            logger.exception(
+                "Unable to recover prior Live camera alarms",
+                extra={
+                    "event_code": "LIVE_CAMERA_ALARM_RECOVERY_FAILED",
+                    "error_code": LIVE_CAMERA_ALARM_CODE,
+                    "sku_name": self.sku_name,
+                    "tyre_id": self.tyre_name,
+                    "details": {"error": str(alarm_error)},
+                },
+            )
 
     def _timing_log(self, msg: str):
         """
@@ -558,6 +754,55 @@ class ContinuousCycleWorker(QObject):
                 f"max_get_wait_ms={max(get_wait_values) if get_wait_values else 0.0:.1f} | "
                 f"avg_convert_copy_ms={(sum(convert_values) / len(convert_values)) if convert_values else 0.0:.1f}"
             )
+
+    def _require_storage_admission(self, stage: str) -> bool:
+        """Fail closed when Apollo runtime storage cannot safely accept a tyre."""
+        try:
+            report = assert_storage_admission_ready(self.media_root)
+            self.status_update.emit(
+                " Storage admission PASS: " + format_storage_admission(report)
+            )
+            logger.info(
+                "Storage admission passed",
+                extra={
+                    "event_code": "STORAGE_ADMISSION_PASSED",
+                    "operation": "inspection_cycle",
+                    "sku_name": self.sku_name,
+                    "status": "PASS",
+                    "details": {"stage": stage, **dict(report)},
+                },
+            )
+            return True
+        except Exception as error:
+            report = dict(getattr(error, "report", {}) or {})
+            message = (
+                "Storage admission HOLD: "
+                + (format_storage_admission(report) if report else str(error))
+            )
+            try:
+                self.status_update.emit(f" {message}")
+                self.processing_error.emit(message)
+                set_live_progress(
+                    phase="FAILED",
+                    active_zone="-",
+                    images_captured=0,
+                    total_images=len(self.capture_sides),
+                    message="Storage unsafe - Live stopped before next tyre",
+                )
+            except RuntimeError:
+                pass
+            logger.error(
+                "Storage admission blocked Live",
+                extra={
+                    "event_code": "STORAGE_ADMISSION_FAILED",
+                    "error_code": "STORAGE-108",
+                    "operation": "inspection_cycle",
+                    "sku_name": self.sku_name,
+                    "status": "HOLD",
+                    "details": {"stage": stage, **report, "error": str(error)},
+                },
+            )
+            return False
 
     def _log_process_memory(self, stage: str) -> None:
         """Best-effort RAM telemetry; psutil is optional."""
@@ -646,6 +891,7 @@ class ContinuousCycleWorker(QObject):
         execute_start_wall = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         cycle_t0: Optional[float] = None
         cycle_start_wall: Optional[str] = None
+        journal_trigger_recorded = False
         trigger_timestamp = wait_timestamp
         capture_call_wait_inclusive_sec = 0.0
         capture_after_trigger_sec = 0.0
@@ -657,11 +903,15 @@ class ContinuousCycleWorker(QObject):
         # successful arrays long enough to save them, but never allow AI to run
         # for an incomplete inspection cycle.
         capture_failure_message: Optional[str] = None
+        pending_camera_alarm_sides: List[str] = []
+        pending_camera_alarm_reason: Optional[str] = None
+        camera_failure_stage = "CYCLE_SETUP"
         laser_cycle_handle = None
         laser_cycle_result: Optional[Dict[str, Any]] = None
         cycle_capture_dir: Optional[str] = None
         cycle_id: Optional[str] = None
         cycle_date_folder: Optional[str] = None
+        cycle_journal_path: Optional[str] = None
 
         try:
             # Reserve one shared cycle identifier before either hardware path
@@ -678,6 +928,20 @@ class ContinuousCycleWorker(QObject):
             )
             self.status_update.emit(
                 f" Reserved cycle directory: {barcode_context.folder_name}/{cycle_id}"
+            )
+            # AP-107: register a crash-safe journal before the worker starts
+            # waiting for the trigger. A normal no-trigger operator stop removes
+            # this journal/folder so Cycle_N numbering behavior stays unchanged.
+            cycle_journal_path = create_cycle_journal(
+                media_root=self.media_root,
+                cycle_capture_dir=cycle_capture_dir,
+                cycle_id=cycle_id,
+                sku_name=self.sku_name,
+                tyre_name=self.tyre_name,
+                barcode=barcode_context.raw,
+                barcode_folder=barcode_context.folder_name,
+                date_folder=cycle_date_folder or "",
+                capture_count=capture_count,
             )
 
             if self.live_laser_service is not None and self.live_laser_service.enabled:
@@ -705,7 +969,7 @@ class ContinuousCycleWorker(QObject):
             )
 
             def on_cycle_trigger(info: Dict[str, Any]) -> None:
-                nonlocal cycle_t0, cycle_start_wall, trigger_timestamp
+                nonlocal cycle_t0, cycle_start_wall, trigger_timestamp, journal_trigger_recorded
                 self._set_cycle_active(True)
                 cycle_t0 = float(info.get("perf_ts", time.perf_counter()))
                 cycle_start_wall = str(
@@ -734,17 +998,34 @@ class ContinuousCycleWorker(QObject):
                     "note=all cycle totals exclude PLC trigger waiting"
                 )
                 self._log_process_memory("cycle_trigger")
+                if cycle_journal_path:
+                    update_cycle_journal(
+                        cycle_journal_path,
+                        STATE_TRIGGERED,
+                        details={
+                            "source": info.get("source", "-"),
+                            "wall_time": cycle_start_wall,
+                        },
+                        fields={
+                            "trigger_received": True,
+                            "trigger_wall_time": cycle_start_wall,
+                            "trigger_source": info.get("source", "-"),
+                        },
+                    )
+                    journal_trigger_recorded = True
 
             self.status_update.emit(
                 f" Cameras ready. Waiting to capture {len(self.capture_sides)} views..."
             )
 
             capture_call_t0 = time.perf_counter()
+            camera_failure_stage = "CAMERA_CAPTURE"
             images = self.multi_camera_manager.capture_all(
                 sides_to_capture=self.capture_sides,
                 on_cycle_trigger=on_cycle_trigger,
             )
             capture_return_ts = time.perf_counter()
+            camera_failure_stage = "POST_CAPTURE"
             capture_call_wait_inclusive_sec = capture_return_ts - capture_call_t0
 
             if cycle_t0 is None:
@@ -783,6 +1064,22 @@ class ContinuousCycleWorker(QObject):
                     or datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
                 )
 
+            if cycle_journal_path and cycle_t0 is not None and not journal_trigger_recorded:
+                update_cycle_journal(
+                    cycle_journal_path,
+                    STATE_TRIGGERED,
+                    details={
+                        "source": "camera_timing_fallback",
+                        "wall_time": cycle_start_wall,
+                    },
+                    fields={
+                        "trigger_received": True,
+                        "trigger_wall_time": cycle_start_wall,
+                        "trigger_source": "camera_timing_fallback",
+                    },
+                )
+                journal_trigger_recorded = True
+
             capture_after_trigger_sec = max(0.0, capture_return_ts - cycle_t0)
             trigger_wait_sec = max(0.0, cycle_t0 - capture_call_t0)
             self._timing_log(
@@ -793,19 +1090,47 @@ class ContinuousCycleWorker(QObject):
             )
             self._log_camera_timing_summary(capture_count)
 
-            if self._stop_event.is_set():
-                self.status_update.emit(" Capture stopped during camera acquisition.")
-                return False, result
-
             missing_capture_sides = [
                 side for side in self.capture_sides
                 if side not in images or images.get(side) is None
             ]
+            if cycle_journal_path:
+                update_cycle_journal(
+                    cycle_journal_path,
+                    STATE_CAPTURED,
+                    details={
+                        "captured_sides": [
+                            side for side in self.capture_sides
+                            if side in images and images.get(side) is not None
+                        ],
+                        "missing_sides": list(missing_capture_sides),
+                    },
+                    fields={
+                        "captured_sides": [
+                            side for side in self.capture_sides
+                            if side in images and images.get(side) is not None
+                        ],
+                        "missing_capture_sides": list(missing_capture_sides),
+                    },
+                )
+
+            if self._stop_event.is_set():
+                self.status_update.emit(" Capture stopped during camera acquisition.")
+                if cycle_journal_path and cycle_t0 is not None:
+                    mark_cycle_failed(
+                        cycle_journal_path,
+                        "Application/operator stop during active camera acquisition",
+                        failure_stage="CAMERA_CAPTURE_STOPPED",
+                    )
+                return False, result
+
             if missing_capture_sides:
                 capture_failure_message = (
                     "Camera capture failed / missing images for: "
                     + ", ".join(missing_capture_sides)
                 )
+                pending_camera_alarm_sides = list(missing_capture_sides)
+                pending_camera_alarm_reason = capture_failure_message
                 self.status_update.emit(
                     " Partial capture detected. Successfully captured images "
                     "will be saved; AI inspection will be skipped."
@@ -814,6 +1139,12 @@ class ContinuousCycleWorker(QObject):
             if not images or not any(img is not None for img in images.values()):
                 self.status_update.emit(" Capture failed - no images received")
                 self.processing_error.emit("No images captured")
+                if cycle_journal_path:
+                    mark_cycle_failed(
+                        cycle_journal_path,
+                        "No images captured",
+                        failure_stage="CAMERA_CAPTURE",
+                    )
                 return False, result
 
             success_count = sum(1 for img in images.values() if img is not None)
@@ -858,10 +1189,27 @@ class ContinuousCycleWorker(QObject):
                 f"IMAGE_SAVE_DONE | cycle_id={cycle_id} | "
                 f"time={save_sec:.3f}s | saved_sides={len(image_map)}"
             )
+            if cycle_journal_path:
+                update_cycle_journal(
+                    cycle_journal_path,
+                    STATE_IMAGES_SAVED,
+                    details={"saved_sides": list(image_map.keys())},
+                    fields={
+                        "images_saved": bool(image_map),
+                        "saved_sides": list(image_map.keys()),
+                        "image_map": dict(image_map),
+                    },
+                )
 
             if not image_map:
                 self.status_update.emit(" No images saved to cycle directory")
                 self.processing_error.emit("Failed to save images")
+                if cycle_journal_path:
+                    mark_cycle_failed(
+                        cycle_journal_path,
+                        "Failed to save inspection images",
+                        failure_stage="IMAGE_SAVE",
+                    )
                 return False, result
 
             self.images_saved.emit(image_map)
@@ -898,6 +1246,13 @@ class ContinuousCycleWorker(QObject):
                 raise RuntimeError(capture_failure_message)
 
             self.processing_started.emit(cycle_id)
+            if cycle_journal_path:
+                update_cycle_journal(
+                    cycle_journal_path,
+                    STATE_AI_STARTED,
+                    details={"sides": list(self.sides_to_run)},
+                    fields={"ai_started": True},
+                )
             self.status_update.emit(f" Starting inspection stage for {cycle_id}...")
             set_live_progress(
                 phase="INFERENCE",
@@ -910,8 +1265,15 @@ class ContinuousCycleWorker(QObject):
                 self.status_update.emit(
                     " Inspection stage skipped because stop was requested."
                 )
+                if cycle_journal_path:
+                    mark_cycle_failed(
+                        cycle_journal_path,
+                        "Application/operator stop before AI inference",
+                        failure_stage="AI_START_STOPPED",
+                    )
                 return False, result
 
+            camera_failure_stage = "AI_PIPELINE"
             pipeline_t0 = time.perf_counter()
             result = self._run_ai_pipeline(
                 image_map,
@@ -930,14 +1292,41 @@ class ContinuousCycleWorker(QObject):
 
             if not result:
                 self.processing_error.emit("Inspection stage returned no result")
+                if cycle_journal_path:
+                    mark_cycle_failed(
+                        cycle_journal_path,
+                        "Inspection stage returned no result",
+                        failure_stage="AI_PIPELINE",
+                    )
                 return False, result
+
+            if cycle_journal_path:
+                update_cycle_journal(
+                    cycle_journal_path,
+                    STATE_AI_COMPLETED,
+                    details={
+                        "pipeline_status": result.get("pipeline_status"),
+                        "final_label": result.get("final_label"),
+                    },
+                    fields={
+                        "ai_completed": True,
+                        "pipeline_status": result.get("pipeline_status"),
+                        "ai_final_label": result.get("final_label"),
+                        "failed_sides": [
+                            side for side, side_result in (result.get("side_results") or {}).items()
+                            if str((side_result or {}).get("pipeline_status") or "").upper() != "COMPLETED"
+                        ],
+                    },
+                )
 
             result.update(barcode_context.as_dict())
             result["capture_dir"] = cycle_capture_dir
+            result["cycle_journal_path"] = cycle_journal_path
 
             # Camera preparation has already overlapped FFC, saving and AI. Only
             # now, at the cycle boundary, verify that all cameras are ready before
             # displaying/entering the next PLC trigger wait.
+            camera_failure_stage = "CAMERA_REARM_BOUNDARY"
             prep_wait_t0 = time.perf_counter()
             if hasattr(self.multi_camera_manager, "wait_for_next_cycle_ready"):
                 self.status_update.emit(" Confirming cameras ready for next tyre...")
@@ -946,6 +1335,7 @@ class ContinuousCycleWorker(QObject):
                     log_wait=True,
                 )
             prep_wait_sec = time.perf_counter() - prep_wait_t0
+            camera_failure_stage = "POST_CAMERA_REARM"
             prep_state = (
                 self.multi_camera_manager.get_next_cycle_preparation_status()
                 if hasattr(
@@ -1002,38 +1392,81 @@ class ContinuousCycleWorker(QObject):
             # measured from the actual BEAD trigger rather than before capture_all.
             result["timing_total_from_capture_call_sec"] = round(total_cycle_sec, 3)
 
+            overall_timing = {
+                "pre_trigger_wait_sec": max(0.0, cycle_t0 - execute_started_ts),
+                "capture_after_trigger_sec": capture_after_trigger_sec,
+                "capture_call_wait_inclusive_sec": capture_call_wait_inclusive_sec,
+                "image_save_sec": save_sec,
+                "inspection_pipeline_sec": pipeline_sec,
+                "next_cycle_ready_boundary_wait_sec": prep_wait_sec,
+                "laser_boundary_wait_sec": laser_wait_sec,
+                "next_cycle_background_prep_sec": float(
+                    prep_state.get("elapsed_sec", 0.0) or 0.0
+                ),
+                "total_cycle_from_trigger_sec": total_cycle_sec,
+            }
+            camera_timing_for_report = getattr(
+                self.multi_camera_manager,
+                "last_capture_timing",
+                {},
+            )
+            image_save_timing_for_report = getattr(
+                self,
+                "_last_image_save_timing",
+                {},
+            )
+
+            # AP-023 is monitoring-only. Thresholds are deliberately not
+            # hard-coded; no SLA is active until engineering explicitly enables
+            # and configures APOLLO_TIMING_SLA_* values.
+            timing_sla = evaluate_cycle_timing_sla_from_env(
+                overall=overall_timing,
+                camera_timing=camera_timing_for_report,
+                image_save_timing=image_save_timing_for_report,
+                ai_result=result,
+            )
+            result["timing_sla"] = timing_sla
+            result["timing_sla_status"] = timing_sla.get("status", "DISABLED")
+            self._timing_log(
+                f"TIMING_SLA | cycle_id={cycle_id} | "
+                f"{format_timing_sla_summary(timing_sla)}"
+            )
+
+            sla_status = str(timing_sla.get("status") or "DISABLED").upper()
+            if sla_status in ("WARN", "BREACH", "CONFIG_ERROR"):
+                message = (
+                    f"Performance SLA {sla_status}: "
+                    f"warn={int(timing_sla.get('warn_count', 0) or 0)}, "
+                    f"breach={int(timing_sla.get('breach_count', 0) or 0)}"
+                )
+                self.status_update.emit(f" {message}")
+                logger.warning(
+                    message,
+                    extra={
+                        "event_code": "PERFORMANCE_SLA_" + sla_status,
+                        "operation": "inspection_cycle",
+                        "cycle_id": cycle_id,
+                        "sku_name": self.sku_name,
+                        "details": {
+                            "barcode": barcode_context.raw,
+                            "timing_sla": timing_sla,
+                        },
+                    },
+                )
+
             timing_files = save_cycle_timing_report(
                 media_root=self.media_root,
                 sku_name=self.sku_name,
                 cycle_id=cycle_id,
                 cycle_wall_start=cycle_start_wall or execute_start_wall,
-                overall={
-                    "pre_trigger_wait_sec": max(0.0, cycle_t0 - execute_started_ts),
-                    "capture_after_trigger_sec": capture_after_trigger_sec,
-                    "capture_call_wait_inclusive_sec": capture_call_wait_inclusive_sec,
-                    "image_save_sec": save_sec,
-                    "inspection_pipeline_sec": pipeline_sec,
-                    "next_cycle_ready_boundary_wait_sec": prep_wait_sec,
-                    "laser_boundary_wait_sec": laser_wait_sec,
-                    "next_cycle_background_prep_sec": float(
-                        prep_state.get("elapsed_sec", 0.0) or 0.0
-                    ),
-                    "total_cycle_from_trigger_sec": total_cycle_sec,
-                },
-                camera_timing=getattr(
-                    self.multi_camera_manager,
-                    "last_capture_timing",
-                    {},
-                ),
-                image_save_timing=getattr(
-                    self,
-                    "_last_image_save_timing",
-                    {},
-                ),
+                overall=overall_timing,
+                camera_timing=camera_timing_for_report,
+                image_save_timing=image_save_timing_for_report,
                 ai_result=result,
                 barcode=barcode_context.raw,
                 barcode_folder=barcode_context.folder_name,
                 date_folder=cycle_date_folder or "",
+                sla_result=timing_sla,
                 status=str(result.get("pipeline_status") or "COMPLETED"),
             )
             result["cycle_timing_files"] = timing_files
@@ -1049,6 +1482,48 @@ class ContinuousCycleWorker(QObject):
                 f"laser_wait={laser_wait_sec:.3f}s | "
                 f"total={total_cycle_sec:.3f}s"
             )
+
+            # AP-048 fail-safe boundary.  Finish camera/laser readiness and
+            # timing persistence first, then stop Live if any required AI side
+            # failed.  The result is still emitted so GUI/DB can record the
+            # failed-side evidence, but a new tyre is not accepted.
+            inspection_policy = evaluate_inspection_result(
+                result,
+                required_sides=self.sides_to_run,
+            )
+            if inspection_policy.get("hold"):
+                hold_message = format_inspection_hold(inspection_policy)
+                set_live_progress(
+                    phase="FAILED",
+                    active_zone="-",
+                    images_captured=len(self.sides_to_run),
+                    total_images=len(self.sides_to_run),
+                    message=hold_message,
+                )
+                self.status_update.emit(f" {hold_message}")
+                self.status_update.emit(
+                    " Normal PLC ACCEPT/REJECT result is blocked for this tyre. "
+                    "Live inspection will stop for operator review."
+                )
+                self.processing_completed.emit(result)
+                logger.error(
+                    "Inspection cycle placed on HOLD because required AI side failed",
+                    extra={
+                        "event_code": "AI_INSPECTION_HOLD",
+                        "error_code": "AI-048",
+                        "cycle_id": cycle_id,
+                        "tyre_id": self.tyre_name,
+                        "sku_name": self.sku_name,
+                        "status": "HOLD",
+                        "details": {
+                            "barcode": barcode_context.raw,
+                            "failed_sides": inspection_policy.get("failed_sides", []),
+                            "reason": inspection_policy.get("reason", ""),
+                        },
+                    },
+                )
+                self._stop_event.set()
+                return False, result
 
             set_live_progress(
                 phase="COMPLETED",
@@ -1084,6 +1559,14 @@ class ContinuousCycleWorker(QObject):
             return True, result
 
         except Exception as error:
+            if (
+                not pending_camera_alarm_sides
+                and camera_failure_stage in {"CAMERA_CAPTURE", "CAMERA_REARM_BOUNDARY"}
+                and not (self._stop_event.is_set() or self._graceful_stop_requested or self._stopping)
+            ):
+                pending_camera_alarm_sides = ["array"]
+                pending_camera_alarm_reason = str(error)
+
             # An operator stop can interrupt a blocking PLC/camera wait. Do not
             # convert that expected cancellation into INSPECTION_CYCLE_FAILED.
             if (
@@ -1098,7 +1581,30 @@ class ContinuousCycleWorker(QObject):
                     )
                 except RuntimeError:
                     pass
+                if cycle_journal_path and cycle_t0 is not None:
+                    try:
+                        mark_cycle_failed(
+                            cycle_journal_path,
+                            "Application/operator stop during active inspection cycle",
+                            failure_stage=camera_failure_stage,
+                        )
+                    except Exception:
+                        logger.exception("Unable to mark stopped active cycle journal")
                 return False, result
+
+            if cycle_journal_path:
+                try:
+                    mark_cycle_failed(
+                        cycle_journal_path,
+                        str(error),
+                        failure_stage=camera_failure_stage,
+                        details={
+                            "trigger_received": cycle_t0 is not None,
+                            "barcode": barcode_context.raw,
+                        },
+                    )
+                except Exception:
+                    logger.exception("Unable to mark failed cycle journal")
 
             try:
                 failure_cycle_id = locals().get("cycle_id") or f"Capture_{capture_count}"
@@ -1170,6 +1676,11 @@ class ContinuousCycleWorker(QObject):
                 # Operator stop before an actual BEAD trigger leaves only the
                 # reserved empty camera folder. Remove it; never remove folders
                 # that already contain successfully saved camera images.
+                if cycle_t0 is None and cycle_journal_path:
+                    # Preserve the pre-AP107 behavior: an operator stop before
+                    # the actual trigger does not consume a Cycle_N.
+                    discard_cycle_journal(cycle_journal_path)
+                    cycle_journal_path = None
                 if (
                     cycle_t0 is None
                     and cycle_capture_dir
@@ -1188,6 +1699,21 @@ class ContinuousCycleWorker(QObject):
             # PostgreSQL/outbox work is released only after local saving, AI and
             # the next-cycle camera readiness boundary have completed.
             end_production()
+
+            # Persist camera alarms only after the production activity gate is
+            # released. This keeps failure-path database I/O out of the camera/AI
+            # critical section and never delays preservation of successful images.
+            if pending_camera_alarm_sides and not (
+                self._graceful_stop_requested or self._stopping
+            ):
+                for failed_side in pending_camera_alarm_sides:
+                    self._raise_live_camera_alarm(
+                        side_name=failed_side,
+                        reason=pending_camera_alarm_reason or "Camera failure",
+                        stage=camera_failure_stage,
+                        cycle_id=cycle_id or f"Capture_{capture_count}",
+                        barcode=barcode_context.raw,
+                    )
 
     def _save_images_to_cycle(self, images: Dict[str, np.ndarray], cycle_dir: str) -> Dict[str, str]:
         """
@@ -1502,6 +2028,7 @@ class ContinuousCycleWorker(QObject):
         try:
             self._runtimes = None
             self._runtimes_preloaded = False
+            self._ai_bundle_preflight_report = None
             clear_runtime_cache()
             gc.collect()
         except Exception as error:

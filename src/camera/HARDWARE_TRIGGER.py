@@ -22,6 +22,7 @@ from arena_api.system import system
 from arena_api.buffer import BufferFactory
 
 import ctypes
+import json
 import time
 import threading
 import queue
@@ -33,6 +34,20 @@ from typing import Optional, Dict, List, Any, Tuple, Callable
 from src.COMMON.camera_role_mapping import (
     validate_camera_role_mapping,
     format_camera_role_mapping,
+)
+from src.COMMON.camera_profile_readback import (
+    validate_camera_profile_readback,
+    format_camera_profile_readback_summary,
+)
+from src.COMMON.camera_geometry_contract import (
+    validate_camera_profile_geometry,
+    format_camera_geometry_validation,
+)
+from src.COMMON.ffc_provenance import (
+    FFC_ALGORITHM_ID,
+    fingerprint_ffc_gain_vector,
+    build_ffc_provenance_record,
+    append_ffc_provenance_jsonl,
 )
 PLC_IO_LOCK = threading.RLock()
 import numpy as np
@@ -336,6 +351,26 @@ def log(msg: str) -> None:
     print(f"{ts} | {msg}", flush=True)
 
 
+_PROFILE_READBACK_LOG_LOCK = threading.Lock()
+_FFC_PROVENANCE_LOG_LOCK = threading.Lock()
+
+
+def _persist_profile_readback_summary(summary: Dict[str, Any]) -> None:
+    """Best-effort JSONL evidence for AP-020 camera-profile readback."""
+    try:
+        runtime_root = Path(_env_str("APOLLO_RUNTIME_ROOT", str(_project_root())))
+        log_dir = runtime_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / "camera_profile_readback.jsonl"
+        payload = dict(summary)
+        payload["timestamp"] = datetime.now().isoformat(timespec="milliseconds")
+        with _PROFILE_READBACK_LOG_LOCK:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    except Exception as error:
+        log(f"[PROFILE READBACK][WARN] Could not persist summary: {error}")
+
+
 # =========================================================
 # SOFTWARE FFC HELPERS
 # =========================================================
@@ -523,6 +558,7 @@ def compute_ffc_gain_from_image(
     ).astype(np.float32)
 
     stats: Dict[str, Any] = {
+        "algorithm_id": FFC_ALGORITHM_ID,
         "target_mode": config.target_mode,
         "target": target,
         "profile_min": float(np.min(column_profile)),
@@ -531,7 +567,9 @@ def compute_ffc_gain_from_image(
         "gain_min": float(np.min(gain_values)),
         "gain_max": float(np.max(gain_values)),
         "gain_mean": float(np.mean(gain_values)),
+        "gain_count": int(gain_values.size),
         "gain_count_at_max": int(np.sum(gain_values >= config.gain_max)),
+        "gain_sha256": fingerprint_ffc_gain_vector(gain_values),
     }
     return gain_values, stats
 
@@ -1236,6 +1274,8 @@ class LineScanCamera:
         # INNERWALL acquisition settings even though it is opened only once.
         self.role_profiles: Dict[str, Dict[str, Any]] = {}
         self.active_role_profile: Optional[str] = None
+        self.active_sku_name: str = "-"
+        self.last_profile_readback: Optional[Dict[str, Any]] = None
 
         self.packet_size = PACKET_SIZE
         self.packet_delay = PACKET_DELAY
@@ -1851,6 +1891,7 @@ class LineScanCamera:
         actual_gain = self._get_node_value("Gain", "-")
 
         ok = bool(geometry_ok and rate_ok and exposure_ok and gain_ok)
+        self._last_applied_exposure_target = float(applied_exposure_target)
         log(
             f"[{role_tag}] ROLE_PROFILE_APPLIED serial={self.serial_number} "
             f"status={'OK' if ok else 'ERROR'} "
@@ -1862,6 +1903,92 @@ class LineScanCamera:
             f"requested_gain={self.gain} actual_gain={actual_gain}"
         )
         return ok
+
+    def _expected_trigger_readback(self) -> Tuple[Dict[str, Any], bool]:
+        if self.frame_trigger_stream:
+            return ({
+                "trigger_selector": "FrameStart",
+                "trigger_source": "Software",
+                "trigger_activation": TRIGGER_ACTIVATION,
+                "trigger_mode": "On",
+            }, True)
+        if self.continuous_stream:
+            return ({"trigger_mode": "Off"}, False)
+        if TRIGGER_MODE in ("software", "plc_software"):
+            return ({
+                "trigger_selector": TRIGGER_SELECTOR or "AcquisitionStart",
+                "trigger_source": TRIGGER_SOURCE or "Software",
+                "trigger_activation": TRIGGER_ACTIVATION,
+                "trigger_mode": "On",
+            }, True)
+        return ({"trigger_mode": "Off"}, False)
+
+    def _validate_live_profile_readback(self, context: str) -> Dict[str, Any]:
+        trigger_expected, trigger_required = self._expected_trigger_readback()
+        line_rate_required = bool(
+            self.acquisition_line_rate_enable and self.acquisition_line_rate > 0
+        )
+        applied_exposure = float(
+            getattr(self, "_last_applied_exposure_target", self.exposure_time)
+        )
+        expected = {
+            "width": self.width,
+            "height": self.camera_height,
+            "pixel_format": self.pixel_format,
+            "acquisition_mode": self.acquisition_mode,
+            "exposure_time": applied_exposure,
+            "gain": self.gain,
+            "acquisition_line_rate_enable": bool(self.acquisition_line_rate_enable),
+            "acquisition_line_rate": self.acquisition_line_rate,
+            **trigger_expected,
+        }
+        actual = {
+            "width": self._get_node_value("Width", None),
+            "height": self._get_node_value("Height", None),
+            "pixel_format": self._get_node_value("PixelFormat", None),
+            "acquisition_mode": self._get_node_value("AcquisitionMode", None),
+            "exposure_time": self._get_node_value("ExposureTime", None),
+            "gain": self._get_node_value("Gain", None),
+            "acquisition_line_rate_enable": self._get_node_value(
+                "AcquisitionLineRateEnable", False
+            ),
+            "acquisition_line_rate": self._get_node_value(
+                "AcquisitionLineRate", None
+            ),
+            "trigger_selector": self._get_node_value("TriggerSelector", None),
+            "trigger_source": self._get_node_value("TriggerSource", None),
+            "trigger_activation": self._get_node_value("TriggerActivation", None),
+            "trigger_mode": self._get_node_value("TriggerMode", None),
+        }
+        summary = validate_camera_profile_readback(
+            expected,
+            actual,
+            line_rate_required=line_rate_required,
+            trigger_required=trigger_required,
+        )
+        summary.update({
+            "serial": self.serial_number,
+            "camera_name": self.camera_name,
+            "sku": self.active_sku_name,
+            "role": self.active_role_profile or "fallback",
+            "context": str(context),
+            "requested_exposure_time": float(self.exposure_time),
+            "applied_exposure_time": applied_exposure,
+            "final_height": int(self.final_height),
+        })
+        self.last_profile_readback = summary
+        _persist_profile_readback_summary(summary)
+        log(
+            f"[PROFILE READBACK] serial={self.serial_number} "
+            f"role={summary['role']} context={context} "
+            f"{format_camera_profile_readback_summary(summary)}"
+        )
+        if not summary.get("valid"):
+            raise RuntimeError(
+                f"Camera profile readback validation failed for serial={self.serial_number} "
+                f"role={summary['role']}: " + "; ".join(summary.get("errors", []))
+            )
+        return summary
 
     def configure_for_live(self) -> None:
         if not self.is_connected or self.device is None or self.nodemap is None:
@@ -1899,6 +2026,7 @@ class LineScanCamera:
         self._set_node("GainAuto", self.gain_auto)
         time.sleep(0.02)
 
+        self._last_applied_exposure_target = float(self.exposure_time)
         if self.acquisition_line_rate_enable and self.acquisition_line_rate > 0:
             requested_rate = float(self.acquisition_line_rate)
 
@@ -1954,6 +2082,7 @@ class LineScanCamera:
                 float(self.exposure_time),
                 0.99 * (1_000_000.0 / max(actual_rate, 1.0)),
             )
+            self._last_applied_exposure_target = float(final_safe_exposure)
 
             exposure_ok = self._set_node(
                 "ExposureTime",
@@ -2007,6 +2136,7 @@ class LineScanCamera:
         self._set_node("GevSCPD", getattr(self, "packet_delay", PACKET_DELAY))
 
         self._configure_trigger()
+        self._validate_live_profile_readback("configure_for_live")
 
         if self.frame_trigger_stream and SHARED_SINGLE_FRAME_MODE:
             actual_height = self._get_node_value("Height", None)
@@ -2271,6 +2401,18 @@ class LineScanCamera:
                         f"[CAMERA_REARM] ERROR role={role_tag} "
                         f"serial={self.serial_number} stage=trigger_configuration "
                         f"target={target_role}"
+                    )
+                    return False
+
+                try:
+                    self._validate_live_profile_readback(
+                        f"shared_role_transition:{current_role}->{target_role}"
+                    )
+                except Exception as error:
+                    log(
+                        f"[CAMERA_REARM] ERROR role={role_tag} "
+                        f"serial={self.serial_number} stage=profile_readback "
+                        f"target={target_role} error={error}"
                     )
                     return False
 
@@ -2846,6 +2988,8 @@ class MultiCameraManager:
             for item in self.role_config
         }
         self.last_ffc_stats: Dict[str, Dict[str, Any]] = {}
+        self.last_ffc_provenance: Dict[str, Dict[str, Any]] = {}
+        self.active_sku_name: str = "-"
 
         if not self.role_config:
             raise RuntimeError(
@@ -3113,6 +3257,28 @@ class MultiCameraManager:
                     "copied BEAD values for backward compatibility"
                 )
 
+        # AP-021: keep a runtime guard even if apply_camera_profile() is called
+        # directly by a future integration path that bypasses sku_profile_runtime.
+        # In the optional direct-full-frame mode, shared Inner/Bead must also
+        # have final_height == camera_height.
+        geometry_check = validate_camera_profile_geometry(
+            cameras_cfg,
+            project_root=_project_root(),
+            require_all_roles=False,
+            direct_full_frame_roles=(
+                ("innerwall", "bead")
+                if SHARED_INNER_BEAD and SHARED_SINGLE_FRAME_MODE
+                else ()
+            ),
+        )
+        if not geometry_check["valid"]:
+            raise ValueError(
+                f"Camera profile geometry preflight failed for SKU={sku_name}: "
+                + format_camera_geometry_validation(geometry_check)
+            )
+
+        self.active_sku_name = str(sku_name or "-").strip() or "-"
+
         log("=" * 60)
         log(f"[CAMERA PROFILE] Applying SKU camera profile | SKU={sku_name}")
         log("=" * 60)
@@ -3141,6 +3307,7 @@ class MultiCameraManager:
             )
 
         for cam in self.cameras:
+            cam.active_sku_name = str(sku_name)
             matched_profiles: Dict[str, Dict[str, Any]] = {}
             enabled_role_order: List[str] = []
 
@@ -3356,6 +3523,66 @@ class MultiCameraManager:
         self._streams_started = False
         log("All camera streams stopped and capture waits released")
 
+    def _persist_ffc_provenance(
+        self,
+        *,
+        side_name: str,
+        image: np.ndarray,
+        cycle: int,
+        config: SoftwareFFCConfig,
+        stats: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Persist one AP-022 software-FFC provenance record.
+
+        Current Live FFC is runtime-dynamic: the gain vector is computed from
+        the captured stitched image itself.  Therefore there is no external
+        per-SKU calibration asset to version here.  The provenance record
+        fingerprints the exact runtime config and per-column gain vector used
+        for this SKU/cycle/role/physical camera without hashing the huge image.
+        """
+        role = _normalise_side_name(side_name)
+        serial = str(self.side_to_camera.get(role, "")).strip()
+        if not serial:
+            raise RuntimeError(
+                f"FFC provenance cannot resolve physical camera serial for role={role}"
+            )
+
+        config_mapping = {
+            "enabled": bool(config.enabled),
+            "target_mode": config.target_mode,
+            "gain_min": float(config.gain_min),
+            "gain_max": float(config.gain_max),
+            "row_block": int(config.row_block),
+        }
+        record = build_ffc_provenance_record(
+            sku=self.active_sku_name,
+            cycle_index=cycle,
+            role=role,
+            camera_serial=serial,
+            config=config_mapping,
+            image_shape=image.shape,
+            image_dtype=str(image.dtype),
+            stats=stats,
+            gain_sha256=stats.get("gain_sha256"),
+        )
+
+        runtime_root = Path(_env_str("APOLLO_RUNTIME_ROOT", str(_project_root())))
+        provenance_path = runtime_root / "logs" / "ffc_provenance.jsonl"
+        with _FFC_PROVENANCE_LOG_LOCK:
+            append_ffc_provenance_jsonl(provenance_path, record)
+            self.last_ffc_provenance[role] = record
+
+        stats["provenance_id"] = record["provenance_id"]
+        stats["camera_serial"] = serial
+        stats["sku"] = record["sku"]
+        log(
+            f"[FFC PROVENANCE] side={role} cycle={cycle} sku={record['sku']} "
+            f"serial={serial} provenance_id={record['provenance_id'][:12]} "
+            f"config_sha={record['config_sha256'][:12]} "
+            f"gain_sha={(record.get('gain_sha256') or '-')[:12]}"
+        )
+        return record
+
     def _apply_ffc_one(
         self,
         side_name: str,
@@ -3369,8 +3596,16 @@ class MultiCameraManager:
         )
 
         if not config.enabled:
+            stats = {"enabled": False, "algorithm_id": FFC_ALGORITHM_ID}
+            self._persist_ffc_provenance(
+                side_name=side_name,
+                image=image,
+                cycle=cycle,
+                config=config,
+                stats=stats,
+            )
             log(f"[FFC] SKIP side={side_name} cycle={cycle} enabled=False")
-            return side_name, image, {"enabled": False}
+            return side_name, image, stats
 
         log(
             f"[FFC] START side={side_name} cycle={cycle} "
@@ -3381,6 +3616,13 @@ class MultiCameraManager:
         corrected, stats = correct_image_with_software_ffc(
             image=image,
             config=config,
+        )
+        self._persist_ffc_provenance(
+            side_name=side_name,
+            image=corrected,
+            cycle=cycle,
+            config=config,
+            stats=stats,
         )
 
         log(
@@ -3475,6 +3717,8 @@ class MultiCameraManager:
             for side_name, stats in stats_by_side.items():
                 side_timing = self.last_capture_timing.setdefault("sides", {}).setdefault(side_name, {})
                 side_timing["ffc_sec"] = float(stats.get("elapsed_sec", 0.0) or 0.0)
+                if stats.get("provenance_id"):
+                    side_timing["ffc_provenance_id"] = str(stats["provenance_id"])
         if hasattr(self, "last_capture_timing"):
             timing_start = self.last_capture_timing.get(
                 "trigger_started_ts",

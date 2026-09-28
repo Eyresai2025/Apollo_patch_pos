@@ -11,6 +11,15 @@ from datetime import datetime
 from PyQt5.QtCore import QObject, QThread, pyqtSignal, pyqtSlot, Qt
 from PyQt5.QtWidgets import QMessageBox
 
+from src.COMMON.hardware_resource_manager import (
+    ALL_HARDWARE_RESOURCES,
+    OWNER_SYSTEM_CHECK,
+    OWNER_SYSTEM_READY,
+    HardwareResourceBusyError,
+    format_hardware_conflicts,
+    get_hardware_resource_manager,
+)
+
 
 _HARDWARE_STATE = {
     "ready": False,
@@ -88,6 +97,13 @@ def release_hardware_state_resources():
     _close_camera_manager(manager)
     with _PLC_IO_LOCK:
         _disconnect_plc_client(client)
+
+    # AP-105: Test Mode readiness is a persistent logical owner because the
+    # connected PLC + MultiCameraManager are deliberately retained for Live and
+    # New SKU. Releasing the hardware state must release that ownership too.
+    ownership = get_hardware_resource_manager()
+    ownership.release(OWNER_SYSTEM_READY)
+    ownership.release(OWNER_SYSTEM_CHECK)
 
 
 def ensure_plc_client_connected(env_path=None):
@@ -1101,9 +1117,38 @@ def start_full_hardware_check_from_test_page(test_page, media_path):
         )
         return
 
+    # AP-105 ownership gate. Never tear down resources that belong to Live,
+    # Device, Capture or New SKU merely because the operator clicked Hardware
+    # Check. A previous SYSTEM_READY state is the one safe takeover: close it
+    # first, then establish a fresh check lease.
+    ownership = get_hardware_resource_manager()
+    conflicts = ownership.conflicts(OWNER_SYSTEM_CHECK, ALL_HARDWARE_RESOURCES)
+    conflict_owners = set(conflicts.values())
+    if conflicts and conflict_owners != {OWNER_SYSTEM_READY}:
+        _show_test_page_message(
+            test_page,
+            "warning",
+            "Hardware Resources Busy",
+            "Full Hardware Check cannot start while another Apollo feature owns hardware.",
+            informative_text=format_hardware_conflicts(conflicts),
+        )
+        return
+
     # Release previous Test Mode resources before a rerun. Otherwise an old
     # Snap7 session or Arena manager can cause Receive timeout / Not connected.
     reset_hardware_state(release_resources=True)
+    try:
+        ownership.acquire(OWNER_SYSTEM_CHECK, ALL_HARDWARE_RESOURCES)
+    except HardwareResourceBusyError as exc:
+        _show_test_page_message(
+            test_page,
+            "warning",
+            "Hardware Resources Busy",
+            "Full Hardware Check could not reserve the PLC/camera/laser stack.",
+            informative_text=format_hardware_conflicts(exc.conflicts),
+        )
+        return
+
     _HARDWARE_STATE["check_running"] = True
 
     light_feedback = {}
@@ -1127,6 +1172,25 @@ def start_full_hardware_check_from_test_page(test_page, media_path):
     thread.started.connect(worker.run, Qt.QueuedConnection)
 
     def on_finished(result):
+        # AP-105: a successful test intentionally retains the connected shared
+        # PLC/camera objects, therefore ownership transitions to SYSTEM_READY.
+        # If the transition itself fails, fail closed and release hardware.
+        if result.get("overall_ok"):
+            try:
+                ownership.transfer(
+                    OWNER_SYSTEM_CHECK,
+                    OWNER_SYSTEM_READY,
+                    ALL_HARDWARE_RESOURCES,
+                )
+            except Exception as exc:
+                result["overall_ok"] = False
+                result.setdefault("messages", []).append(
+                    f"Hardware ownership transition failed: {exc}"
+                )
+                ownership.release(OWNER_SYSTEM_CHECK)
+        else:
+            ownership.release(OWNER_SYSTEM_CHECK)
+
         test_page.last_hardware_check_result = result
 
         _apply_result_to_test_page(test_page, result)
@@ -1181,6 +1245,7 @@ def start_full_hardware_check_from_test_page(test_page, media_path):
 
     def on_error(message):
         _HARDWARE_STATE["check_running"] = False
+        ownership.release(OWNER_SYSTEM_CHECK)
         reset_hardware_state(release_resources=True)
 
         _set_status(test_page.m99_dot, test_page.m99_txt, "err", "PLC check error")
@@ -1208,6 +1273,9 @@ def start_full_hardware_check_from_test_page(test_page, media_path):
 
     def cleanup():
         _HARDWARE_STATE["check_running"] = False
+        # Harmless after success because ownership has already transferred to
+        # SYSTEM_READY; critical on any unexpected worker termination.
+        ownership.release(OWNER_SYSTEM_CHECK)
         test_page._hardware_check_thread = None
         test_page._hardware_check_worker = None
 

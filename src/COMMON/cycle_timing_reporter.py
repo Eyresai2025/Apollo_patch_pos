@@ -60,6 +60,7 @@ def save_cycle_timing_report(
     barcode: str = '',
     barcode_folder: str = '',
     date_folder: str = '',
+    sla_result: Optional[Mapping[str, Any]] = None,
     status: str = 'COMPLETED',
     error: str = '',
 ) -> Dict[str, str]:
@@ -180,6 +181,70 @@ def save_cycle_timing_report(
     _append_csv(root / 'all_cycles_timing.csv', cycle_fields, rows)
     _append_csv(root / 'all_cycles_ai_side_stage_timing.csv', ai_fields, ai_rows)
 
+    sla_files: Dict[str, str] = {}
+    timing_sla = _json_safe(sla_result or {})
+    if sla_result is not None:
+        sla_fields = [
+            'sku_name','date','cycle_id','barcode','barcode_folder','cycle_start',
+            'cycle_status','sla_status','metric','scope','label','duration_sec',
+            'warn_sec','breach_sec','detail',
+        ]
+        sla_rows: list[Dict[str, Any]] = [{
+            'sku_name': sku,
+            'date': date_folder,
+            'cycle_id': cycle,
+            'barcode': barcode_value,
+            'barcode_folder': barcode_dir_name,
+            'cycle_start': cycle_wall_start,
+            'cycle_status': status,
+            'sla_status': str((sla_result or {}).get('status') or ''),
+            'metric': '__SUMMARY__',
+            'scope': 'all',
+            'label': 'Cycle timing SLA summary',
+            'duration_sec': '',
+            'warn_sec': '',
+            'breach_sec': '',
+            'detail': (
+                f"evaluated={int((sla_result or {}).get('evaluated_count', 0) or 0)};"
+                f"warn={int((sla_result or {}).get('warn_count', 0) or 0)};"
+                f"breach={int((sla_result or {}).get('breach_count', 0) or 0)}"
+            ),
+        }]
+        for item_raw in list((sla_result or {}).get('evaluations') or []):
+            item = dict(item_raw or {})
+            sla_rows.append({
+                'sku_name': sku,
+                'date': date_folder,
+                'cycle_id': cycle,
+                'barcode': barcode_value,
+                'barcode_folder': barcode_dir_name,
+                'cycle_start': cycle_wall_start,
+                'cycle_status': status,
+                'sla_status': str(item.get('status') or ''),
+                'metric': str(item.get('metric') or ''),
+                'scope': str(item.get('scope') or ''),
+                'label': str(item.get('label') or ''),
+                'duration_sec': _float(item.get('duration_sec')),
+                'warn_sec': '' if item.get('warn_sec') is None else _float(item.get('warn_sec')),
+                'breach_sec': '' if item.get('breach_sec') is None else _float(item.get('breach_sec')),
+                'detail': str(item.get('rule') or ''),
+            })
+
+        sla_csv = cycle_dir / 'cycle_timing_sla.csv'
+        date_sla_csv = root / 'all_cycles_sla.csv'
+        _append_csv(sla_csv, sla_fields, sla_rows)
+        _append_csv(date_sla_csv, sla_fields, sla_rows)
+        sla_json = cycle_dir / 'cycle_timing_sla.json'
+        sla_json.write_text(
+            json.dumps(timing_sla, indent=2, ensure_ascii=False),
+            encoding='utf-8',
+        )
+        sla_files = {
+            'sla_csv': str(sla_csv),
+            'date_sla_csv': str(date_sla_csv),
+            'sla_json': str(sla_json),
+        }
+
     payload = {
         'schema_version': 1,
         'sku_name': sku,
@@ -206,11 +271,13 @@ def save_cycle_timing_report(
                 for side, item in dict(result.get('side_results') or {}).items()
             },
         },
+        'timing_sla': timing_sla,
         'files': {
             'cycle_csv': str(cycle_csv),
             'ai_csv': str(ai_csv),
             'date_cycle_csv': str(root / 'all_cycles_timing.csv'),
             'date_ai_csv': str(root / 'all_cycles_ai_side_stage_timing.csv'),
+            **sla_files,
         },
     }
     summary = cycle_dir / 'cycle_timing_summary.json'

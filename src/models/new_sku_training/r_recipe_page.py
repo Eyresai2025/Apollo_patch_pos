@@ -90,7 +90,7 @@ class RRecipeCreationPage(QWidget):
         root.setContentsMargins(18, 12, 18, 10)
         root.setSpacing(10)
 
-        title = QLabel('Fast R Recipe Creation')
+        title = QLabel('Recipe Creation')
         title.setStyleSheet(
             "font:700 16pt 'Segoe UI'; color:#571c86;"
         )

@@ -211,9 +211,23 @@ def _resolve_candidate_path(
     return checks[0].resolve() if checks else candidate.resolve()
 
 
-def _load_json_object(path: Path, label: str) -> dict:
+def _require_nonempty_file(path: Path, label: str) -> Path:
+    """Require a real, non-empty artifact before Live runtime construction."""
     if not path.is_file():
         raise FileNotFoundError(f"{label} not found: {path}")
+    try:
+        size = int(path.stat().st_size)
+    except Exception as error:
+        raise PatchCoreConfigurationError(
+            f"Unable to inspect {label}: {path}: {error}"
+        ) from error
+    if size <= 0:
+        raise PatchCoreConfigurationError(f"{label} is empty: {path}")
+    return path
+
+
+def _load_json_object(path: Path, label: str) -> dict:
+    _require_nonempty_file(path, label)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
@@ -233,6 +247,10 @@ def _load_threshold_file(path: Path) -> tuple[float, dict]:
         ) from error
     if not np.isfinite(threshold):
         raise PatchCoreConfigurationError(f"Threshold must be finite: {path}")
+    if threshold < 0:
+        raise PatchCoreConfigurationError(
+            f"Threshold must be >= 0 for PatchCore anomaly distance: {path} (got {threshold})"
+        )
     return threshold, payload
 
 
@@ -518,6 +536,18 @@ def resolve_patchcore_artifacts(
         sku_name=sku_name,
         side_name=side_name,
     )
+
+    # AP-042: all selected runtime artifacts must exist and be non-empty before
+    # a loaded SKU can ever reach camera-stream/PLC-trigger arming.
+    _require_nonempty_file(threshold_path, f"{side_name} threshold JSON")
+    _require_nonempty_file(model_path, f"{side_name} PatchCore model")
+    if template_path is not None:
+        _require_nonempty_file(template_path, f"{side_name} R template")
+    if r_recipe_path is not None:
+        _require_nonempty_file(r_recipe_path, f"{side_name} fast R recipe")
+    if calibration_path is not None:
+        _require_nonempty_file(calibration_path, f"{side_name} offset calibration")
+
     calibration_metadata = (
         _load_json_object(calibration_path, "offset calibration JSON")
         if calibration_path is not None
@@ -550,6 +580,34 @@ def resolve_patchcore_artifacts(
             raise PatchCoreConfigurationError(
                 f"Calibration for {side_name} is missing one_rev_target_px/one_rev_tread_px: "
                 f"{calibration_path}"
+            )
+
+        try:
+            offset_ratio = float(calibration_metadata.get("offset_ratio"))
+        except (TypeError, ValueError) as error:
+            raise PatchCoreConfigurationError(
+                f"Calibration offset_ratio must be numeric for {side_name}: {calibration_path}"
+            ) from error
+        if not np.isfinite(offset_ratio):
+            raise PatchCoreConfigurationError(
+                f"Calibration offset_ratio must be finite for {side_name}: {calibration_path}"
+            )
+
+        one_rev_value = calibration_metadata.get(
+            "one_rev_target_px",
+            calibration_metadata.get("one_rev_tread_px"),
+        )
+        try:
+            one_rev = float(one_rev_value)
+        except (TypeError, ValueError) as error:
+            raise PatchCoreConfigurationError(
+                f"Calibration one_rev_target_px/one_rev_tread_px must be numeric "
+                f"for {side_name}: {calibration_path}"
+            ) from error
+        if not np.isfinite(one_rev) or one_rev <= 0:
+            raise PatchCoreConfigurationError(
+                f"Calibration one_rev_target_px/one_rev_tread_px must be > 0 "
+                f"for {side_name}: {calibration_path} (got {one_rev_value!r})"
             )
 
     return PatchCoreArtifactSet(
