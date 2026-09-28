@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict
 
@@ -13,7 +14,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from .cropping_service import run_crop_job
+from .cropping_engine_router import normalize_version, run_crop_job_versioned
 
 
 ROLES = ("sidewall1", "sidewall2", "tread", "innerwall", "bead")
@@ -23,6 +24,14 @@ ROLE_INFO = {
     "tread": ("Tread", "Target image + Sidewall 1 anchor + tread calibration"),
     "innerwall": ("Inner Side", "Target image + Sidewall 1 anchor + inner calibration"),
     "bead": ("Bead", "Target image + Sidewall 1 anchor + bead calibration"),
+}
+
+ROLE_INFO_V2 = {
+    "sidewall1": ("Sidewall 1", "AI Team Fast ROI V2 • LEFT ROI • template + recipe"),
+    "sidewall2": ("Sidewall 2", "AI Team Fast ROI V2 • RIGHT ROI • template + recipe"),
+    "tread": ("Tread", "Existing offset engine • Sidewall 1 anchor + tread calibration"),
+    "innerwall": ("Inner Side", "Existing offset engine • Sidewall 1 anchor + inner calibration"),
+    "bead": ("Bead", "Existing offset engine • Sidewall 1 anchor + bead calibration"),
 }
 
 
@@ -36,17 +45,63 @@ class CropWorker(QThread):
     finishedSignal = pyqtSignal(dict)
     errorSignal = pyqtSignal(str)
 
-    def __init__(self, jobs: list[dict], parent=None):
+    def __init__(self, jobs: list[dict], cropping_version: str = "v1", parent=None):
         super().__init__(parent)
         self.jobs = [dict(job) for job in jobs]
+        self.cropping_version = normalize_version(cropping_version)
+
+    def _run_one(self, job: dict) -> tuple[str, dict]:
+        role = str(job["role"])
+        result = run_crop_job_versioned(job, self.statusSignal.emit)
+        return role, result
 
     def run(self):
         try:
             payload = {}
-            for job in self.jobs:
-                role = str(job["role"])
-                payload[role] = run_crop_job(job, self.statusSignal.emit)
-            self.finishedSignal.emit({"status": "success", "roles": payload})
+
+            # V1 follows the existing production order exactly.
+            if self.cropping_version == "v1":
+                for job in self.jobs:
+                    role, result = self._run_one(job)
+                    payload[role] = result
+
+            else:
+                # V2 changes only SW1/SW2. The two supplied AI engines are
+                # independent and are launched in parallel, matching the AI
+                # team's master-main behavior. Offset sides are still the
+                # existing V1 implementation and run after SW1 finishes so the
+                # Sidewall1 anchor JSON is already available.
+                sidewall_jobs = [
+                    job for job in self.jobs
+                    if str(job.get("role", "")).lower() in {"sidewall1", "sidewall2"}
+                ]
+                offset_jobs = [
+                    job for job in self.jobs
+                    if str(job.get("role", "")).lower() not in {"sidewall1", "sidewall2"}
+                ]
+
+                if len(sidewall_jobs) > 1:
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="crop_v2") as pool:
+                        futures = [pool.submit(self._run_one, job) for job in sidewall_jobs]
+                        for future in futures:
+                            role, result = future.result()
+                            payload[role] = result
+                else:
+                    for job in sidewall_jobs:
+                        role, result = self._run_one(job)
+                        payload[role] = result
+
+                for job in offset_jobs:
+                    role, result = self._run_one(job)
+                    payload[role] = result
+
+            self.finishedSignal.emit(
+                {
+                    "status": "success",
+                    "cropping_version": self.cropping_version,
+                    "roles": payload,
+                }
+            )
         except Exception as exc:
             self.errorSignal.emit(f"{type(exc).__name__}: {exc}")
 
@@ -87,6 +142,9 @@ class RoleCard(QFrame):
     def mousePressEvent(self, event):
         self.clicked.emit(self.role)
         super().mousePressEvent(event)
+
+    def set_subtitle(self, text: str):
+        self.subtitle.setText(str(text))
 
     def set_active(self, active: bool):
         self.setStyleSheet(
@@ -135,6 +193,9 @@ class CroppingPage(QWidget):
         self.media_path = Path(media_path)
         self.sku_name_provider = sku_name_provider
         self.active_role = "sidewall1"
+        # Default to Version 1 so the current production behavior is unchanged
+        # unless the operator explicitly selects Version 2.
+        self.cropping_version = "v1"
         self.worker = None
         self.role_cards: Dict[str, RoleCard] = {}
         self._build_ui()
@@ -161,6 +222,60 @@ class CroppingPage(QWidget):
             )
         )
         return button
+
+    def _apply_engine_selector_style(self):
+        active = self.cropping_version
+        for version, button in (("v1", self.version1_btn), ("v2", self.version2_btn)):
+            selected = version == active
+            button.blockSignals(True)
+            button.setChecked(selected)
+            button.blockSignals(False)
+            if selected:
+                button.setStyleSheet(
+                    "QPushButton{background:#571c86;color:#fff;border:2px solid #571c86;"
+                    "border-radius:10px;padding:0 16px;font:700 8.7pt 'Segoe UI';}"
+                    "QPushButton:hover{background:#6b2aa3;}"
+                )
+            else:
+                button.setStyleSheet(
+                    "QPushButton{background:#fff;color:#675770;border:1px solid #d9cce2;"
+                    "border-radius:10px;padding:0 16px;font:700 8.7pt 'Segoe UI';}"
+                    "QPushButton:hover{background:#f8f3fb;border:1px solid #b995d2;}"
+                )
+
+        if active == "v2":
+            self.engine_active_badge.setText("ACTIVE: VERSION 2")
+            self.engine_active_badge.setStyleSheet(
+                "background:#ede9fe;color:#5b21b6;border:none;border-radius:10px;"
+                "padding:7px 10px;font:800 8pt 'Segoe UI';"
+            )
+        else:
+            self.engine_active_badge.setText("ACTIVE: VERSION 1")
+            self.engine_active_badge.setStyleSheet(
+                "background:#f3f4f6;color:#4b5563;border:none;border-radius:10px;"
+                "padding:7px 10px;font:800 8pt 'Segoe UI';"
+            )
+
+    def set_cropping_version(self, version: str):
+        version = normalize_version(version)
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if version == self.cropping_version:
+            self._apply_engine_selector_style()
+            return
+
+        self.cropping_version = version
+        self._apply_engine_selector_style()
+        self.log.clear()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.status.setText(
+            "Ready — Version 2 AI Team Fast ROI"
+            if version == "v2"
+            else "Ready — Version 1 Existing Production"
+        )
+        self.set_active_role(self.active_role)
+        self.refresh_for_sku()
 
     def _field_row(self, grid, row: int, label: str, edit: QLineEdit, browse):
         label_widget = QLabel(label)
@@ -206,6 +321,57 @@ class CroppingPage(QWidget):
         )
         outer.addWidget(title)
         outer.addWidget(subtitle)
+
+        # --------------------------------------------------------------
+        # CROPPING ENGINE SELECTOR
+        # Version 1 = current Apollo production logic (untouched).
+        # Version 2 = AI-team Fast ROI for SW1/SW2 only.
+        # --------------------------------------------------------------
+        engine_frame = QFrame()
+        engine_frame.setObjectName("CropEngineSelector")
+        engine_frame.setStyleSheet(
+            "QFrame#CropEngineSelector{background:#fbf9fd;border:1px solid #e4d9eb;"
+            "border-radius:12px;}"
+        )
+        engine_layout = QHBoxLayout(engine_frame)
+        engine_layout.setContentsMargins(12, 8, 12, 8)
+        engine_layout.setSpacing(10)
+
+        engine_title_box = QVBoxLayout()
+        engine_title_box.setSpacing(1)
+        engine_title = QLabel("Cropping Engine")
+        engine_title.setStyleSheet(
+            "font:700 9.5pt 'Segoe UI';color:#571c86;border:none;"
+        )
+        engine_hint = QLabel("Choose the algorithm for Sidewall 1 and Sidewall 2")
+        engine_hint.setStyleSheet(
+            "font:500 8pt 'Segoe UI';color:#887b91;border:none;"
+        )
+        engine_title_box.addWidget(engine_title)
+        engine_title_box.addWidget(engine_hint)
+        engine_layout.addLayout(engine_title_box)
+        engine_layout.addSpacing(10)
+
+        self.version1_btn = QPushButton("VERSION 1   •   Existing Production")
+        self.version2_btn = QPushButton("VERSION 2   •   AI Team Fast ROI")
+        for button in (self.version1_btn, self.version2_btn):
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setMinimumHeight(42)
+            button.setMinimumWidth(255)
+
+        self.version1_btn.clicked.connect(lambda: self.set_cropping_version("v1"))
+        self.version2_btn.clicked.connect(lambda: self.set_cropping_version("v2"))
+        engine_layout.addWidget(self.version1_btn)
+        engine_layout.addWidget(self.version2_btn)
+        engine_layout.addStretch(1)
+
+        self.engine_active_badge = QLabel()
+        self.engine_active_badge.setAlignment(Qt.AlignCenter)
+        self.engine_active_badge.setMinimumWidth(175)
+        engine_layout.addWidget(self.engine_active_badge)
+        outer.addWidget(engine_frame)
+        self._apply_engine_selector_style()
 
         content = QHBoxLayout()
         content.setSpacing(12)
@@ -549,7 +715,20 @@ class CroppingPage(QWidget):
                 / role
                 / f"{role}_crop_resize_summary.json"
             )
-            card.set_state("done" if summary.is_file() else "waiting")
+            done = summary.is_file()
+
+            # For SW1/SW2, do not show a V1 result as a completed V2 run (or
+            # vice versa). Old/current summaries without a version field are V1.
+            if done and role in {"sidewall1", "sidewall2"}:
+                try:
+                    import json
+                    payload = json.loads(summary.read_text(encoding="utf-8"))
+                    saved_version = normalize_version(payload.get("cropping_version", "v1"))
+                    done = saved_version == self.cropping_version
+                except Exception:
+                    done = self.cropping_version == "v1"
+
+            card.set_state("done" if done else "waiting")
 
     def refresh_context(self) -> None:
         """Reload paths and completion states for the active SKU."""
@@ -567,10 +746,13 @@ class CroppingPage(QWidget):
 
     def set_active_role(self, role: str):
         self.active_role = role
+        role_info = ROLE_INFO_V2 if self.cropping_version == "v2" else ROLE_INFO
         for key, card in self.role_cards.items():
             card.set_active(key == role)
+            card.set_subtitle(role_info[key][1])
 
-        title, _ = ROLE_INFO[role]
+        title, subtitle = role_info[role]
+        self.role_cards[role].set_subtitle(subtitle)
         defaults = self._defaults(role)
         self.active_title.setText(f"{title} Cropping")
         self.run_btn.setText(f"Crop {title}")
@@ -591,11 +773,22 @@ class CroppingPage(QWidget):
         self.cover_edges_check.setChecked(bool(role_settings["cover_edges"]))
 
         sidewall = role in {"sidewall1", "sidewall2"}
-        self.pipeline_badge.setText(
-            "R TEMPLATE + FAST RECIPE"
-            if sidewall
-            else "SIDEWALL 1 ANCHOR + OFFSET CALIBRATION"
-        )
+        if sidewall and self.cropping_version == "v2":
+            self.pipeline_badge.setText("AI TEAM FAST ROI V2 + RECIPE")
+            self.pipeline_badge.setStyleSheet(
+                "background:#ede9fe;color:#5b21b6;border:none;border-radius:10px;"
+                "padding:5px 10px;font:700 8pt 'Segoe UI';"
+            )
+        else:
+            self.pipeline_badge.setText(
+                "R TEMPLATE + FAST RECIPE"
+                if sidewall
+                else "SIDEWALL 1 ANCHOR + OFFSET CALIBRATION"
+            )
+            self.pipeline_badge.setStyleSheet(
+                "background:#f3e8ff;color:#571c86;border:none;border-radius:10px;"
+                "padding:5px 10px;font:700 8pt 'Segoe UI';"
+            )
 
         self._set_form_row_visible(1, sidewall)
         self._set_form_row_visible(2, sidewall)
@@ -646,6 +839,7 @@ class CroppingPage(QWidget):
         job = {
             "sku_name": sku,
             "role": role,
+            "cropping_version": self.cropping_version,
             "input_path": str(input_path),
             "output_root": values["output"],
             "clear_output": True,
@@ -713,7 +907,7 @@ class CroppingPage(QWidget):
         for role in roles:
             self.role_cards[role].set_state("running")
 
-        self.worker = CropWorker(jobs, self)
+        self.worker = CropWorker(jobs, self.cropping_version, self)
         self.worker.statusSignal.connect(self.log.appendPlainText)
         self.worker.finishedSignal.connect(self._finished)
         self.worker.errorSignal.connect(self._error)
@@ -743,12 +937,25 @@ class CroppingPage(QWidget):
             self.stride_x_spin,
             self.stride_y_spin,
             self.cover_edges_check,
+            self.version1_btn,
+            self.version2_btn,
         ):
             widget.setEnabled(enabled)
 
     def _finished(self, result: Dict[str, Any]):
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
+        finished_version = normalize_version(
+            result.get("cropping_version", self.cropping_version)
+        )
+        self.log.appendPlainText(
+            "\n=== CROPPING ENGINE: "
+            + (
+                "VERSION 2 — AI TEAM FAST ROI (SW1/SW2) ==="
+                if finished_version == "v2"
+                else "VERSION 1 — EXISTING PRODUCTION ==="
+            )
+        )
         for role, summary in dict(result.get("roles") or {}).items():
             ok = (
                 int(summary.get("successful_count", 0)) > 0
@@ -774,8 +981,14 @@ class CroppingPage(QWidget):
         QMessageBox.information(
             self,
             "Cropping",
-            "Cropping completed. Cropped images, resized images, side-wise JSON and "
-            "the shared SKU configuration JSON were saved.",
+            (
+                "Cropping completed using Version 2 for Sidewall 1/2 and the existing "
+                "offset engine for Tread/Inner/Bead. "
+                if finished_version == "v2"
+                else "Cropping completed using Version 1 Existing Production. "
+            )
+            + "Cropped images, resized images, side-wise JSON and the shared SKU "
+              "configuration JSON were saved.",
         )
 
     def _error(self, message: str):
