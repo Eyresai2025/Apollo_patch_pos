@@ -5,14 +5,16 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal  # type: ignore
+from PyQt5.QtCore import Qt, QUrl, pyqtSignal  # type: ignore
+from PyQt5.QtGui import QDesktopServices  # type: ignore
 from PyQt5.QtWidgets import (  # type: ignore
     QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
-    QSpinBox, QDoubleSpinBox, QSizePolicy, QScrollArea,
+    QSpinBox, QDoubleSpinBox, QSizePolicy, QScrollArea, QComboBox,
 )
 
 from .r_recipe_service import FastRecipeWorker
+from .r_recipe_v2_service import FastRecipeV2Worker
 
 
 def _safe_name(value: str) -> str:
@@ -42,7 +44,16 @@ class RRecipeCreationPage(QWidget):
         self.status: Dict[str, QLabel] = {}
         self.buttons: Dict[str, QPushButton] = {}
         self.setting_widgets: Dict[str, Dict[str, QWidget]] = {}
+        self.recipe_version_selector: Optional[QComboBox] = None
+        self._busy = False
+        self._active_sidewall1_version = 'V1'
+        self._version_settings = {'V1': (6000, 4096, 0.50), 'V2': (7500, 4096, 0.40)}
+        self._v2_widgets = []
+        self._browse_buttons = []
+        self._v2_diagnostics_path = None
         self._build_ui()
+        self.recipe_version_selector.currentIndexChanged.connect(self._version_changed)
+        self._version_changed()
 
     def _sku(self) -> str:
         return _safe_name(self.sku_name_provider() if self.sku_name_provider else '')
@@ -51,7 +62,8 @@ class RRecipeCreationPage(QWidget):
         sku = self._sku()
         raw = self.media_path / 'new_sku_images' / sku / role
         template = self.media_path / 'template_extractor' / sku / role / f'{sku}_{role}_template.png'
-        output = self.media_path / 'R_Recipe' / sku / role / f'{sku}_{role}_fast_recipe.json'
+        suffix = '_fast_recipe_v2.json' if role == 'sidewall1' and self._selected_version() == 'V2' else '_fast_recipe.json'
+        output = self.media_path / 'R_Recipe' / sku / role / f'{sku}_{role}{suffix}'
         return raw, template, output
 
     def _make_button(self, text: str, variant: str = "secondary") -> QPushButton:
@@ -105,6 +117,22 @@ class RRecipeCreationPage(QWidget):
             "font:500 9pt 'Segoe UI'; color:#766b80;"
         )
         root.addWidget(subtitle)
+
+        version_row = QHBoxLayout()
+        version_label = QLabel("Sidewall 1 Recipe Version")
+        version_label.setStyleSheet("font:600 9pt 'Segoe UI'; color:#571c86;")
+        self.recipe_version_selector = QComboBox()
+        self.recipe_version_selector.addItem("V1 - Existing Fast R Recipe", "V1")
+        self.recipe_version_selector.addItem("V2 - Phase-independent R Pair", "V2")
+        self.recipe_version_selector.setMinimumWidth(270)
+        self.recipe_version_selector.setFixedHeight(34)
+        self.recipe_version_selector.setStyleSheet("QComboBox{background:#fff;color:#352343;border:1px solid #d6c9e2;border-radius:8px;padding:4px 10px;font:600 9pt 'Segoe UI';} QComboBox:focus{border:1px solid #7a39b3;}")
+        version_hint = QLabel("V2 applies to Sidewall 1. Sidewall 2 continues using its existing recipe engine.")
+        version_hint.setStyleSheet("font:500 8pt 'Segoe UI'; color:#81758a;")
+        version_row.addWidget(version_label)
+        version_row.addWidget(self.recipe_version_selector)
+        version_row.addWidget(version_hint, 1)
+        root.addLayout(version_row)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -253,6 +281,7 @@ class RRecipeCreationPage(QWidget):
                     }
                     """
                 )
+                self._browse_buttons.append(browse_btn)
                 browse_btn.clicked.connect(
                     lambda _=False, r=role, k=key, fm=folder_mode:
                     self._browse(r, k, fm)
@@ -276,6 +305,8 @@ class RRecipeCreationPage(QWidget):
                 f"detectionPanel_{role}"
             )
             settings_panel.setMinimumHeight(112)
+            if role == 'sidewall1':
+                self._sw1_settings_panel = settings_panel
             settings_panel.setMaximumHeight(112)
             settings_panel.setStyleSheet(
                 f"""
@@ -408,6 +439,8 @@ class RRecipeCreationPage(QWidget):
                 label_widget.setStyleSheet(
                     "font:600 8pt 'Segoe UI'; color:#62546c;"
                 )
+                if role == 'sidewall1' and caption == 'R Match Threshold':
+                    self._bootstrap_label = label_widget
                 widget.setSizePolicy(
                     QSizePolicy.Expanding,
                     QSizePolicy.Fixed,
@@ -424,6 +457,26 @@ class RRecipeCreationPage(QWidget):
                 )
                 settings_grid.setColumnStretch(column, 1)
 
+            if role == 'sidewall1':
+                fast_threshold = QDoubleSpinBox()
+                fast_threshold.setRange(0.01, 1.00)
+                fast_threshold.setDecimals(2)
+                fast_threshold.setSingleStep(0.01)
+                fast_threshold.setValue(0.40)
+                fast_threshold.setAlignment(Qt.AlignCenter)
+                fast_threshold.setToolTip('Score threshold for V2 fast pair matching; independent from bootstrap matching.')
+                candidates = QSpinBox()
+                candidates.setRange(1, 10)
+                candidates.setValue(3)
+                candidates.setAlignment(Qt.AlignCenter)
+                candidates.setToolTip('Maximum number of GOOD golden images tried, in natural filename order.')
+                fast_label = QLabel('Fast Recipe Threshold')
+                candidate_label = QLabel('Golden Candidates')
+                for col, lab, field in ((0, fast_label, fast_threshold), (2, candidate_label, candidates)):
+                    lab.setStyleSheet("font:600 8pt 'Segoe UI'; color:#62546c;")
+                    settings_grid.addWidget(lab, 2, col, 1, 2)
+                    settings_grid.addWidget(field, 3, col, 1, 2)
+                    self._v2_widgets.extend([lab, field])
             settings_layout.addLayout(settings_grid)
             card_layout.addWidget(settings_panel)
 
@@ -435,6 +488,21 @@ class RRecipeCreationPage(QWidget):
                 'left_edge_outset_px': left_edge_outset,
                 'right_edge_inset_px': right_edge_inset,
             }
+
+            if role == 'sidewall1':
+                self.setting_widgets[role].update({
+                    'fast_score_threshold': fast_threshold,
+                    'max_golden_candidates': candidates,
+                })
+                self._v2_summary = QLabel('V2 verification: not run | Revolution height: —')
+                self._v2_summary.setWordWrap(True)
+                self._v2_summary.setStyleSheet("font:600 8.5pt 'Segoe UI'; color:#62546c;")
+                self._v2_diagnostics_button = self._make_button('Open V2 Diagnostics')
+                self._v2_diagnostics_button.clicked.connect(self._open_v2_diagnostics)
+                self._v2_diagnostics_button.setEnabled(False)
+                card_layout.addWidget(self._v2_summary)
+                card_layout.addWidget(self._v2_diagnostics_button, 0, Qt.AlignLeft)
+                self._v2_widgets.extend([self._v2_summary, self._v2_diagnostics_button])
 
             action_row = QHBoxLayout()
             action_row.setContentsMargins(0, 2, 0, 0)
@@ -501,25 +569,105 @@ class RRecipeCreationPage(QWidget):
             'Next: Offset Calculation',
             'secondary',
         )
+        self._next_btn = next_btn
         next_btn.clicked.connect(
             self.continueRequested.emit
         )
         footer.addWidget(next_btn)
         root.addLayout(footer)
 
+    def _selected_version(self) -> str:
+        return self.recipe_version_selector.currentData() if self.recipe_version_selector else 'V1'
+
+    def _version_changed(self, *_):
+        version = self._selected_version()
+        settings = self.setting_widgets['sidewall1']
+        fields = ('patch_height', 'patch_width', 'match_threshold')
+        if version != self._active_sidewall1_version:
+            self._version_settings[self._active_sidewall1_version] = tuple(settings[k].value() for k in fields)
+            for key, value in zip(fields, self._version_settings[version]):
+                settings[key].setValue(value)
+            self._active_sidewall1_version = version
+        is_v2 = version == 'V2'
+        for widget in self._v2_widgets:
+            widget.setVisible(is_v2)
+        self._sw1_settings_panel.setMaximumHeight(185 if is_v2 else 112)
+        self._sw1_settings_panel.setMinimumHeight(185 if is_v2 else 112)
+        settings['left_edge_inset_px'].setEnabled(not is_v2)
+        self._bootstrap_label.setText('Bootstrap Threshold' if is_v2 else 'R Match Threshold')
+        settings['left_edge_inset_px'].setToolTip('Not used in V2.' if is_v2 else 'SIDEWALL1 only: moves the detected left tyre boundary inward before the left/right half search split.')
+        # V2 and V1 publish different canonical filenames. Preserve the chosen directory.
+        edit = self.edits['sidewall1']['recipe']
+        default = self._default_paths('sidewall1')[2]
+        previous = edit.text().strip()
+        recipe = Path(previous).parent / default.name if previous else default
+        edit.setText(str(recipe))
+        edit.setReadOnly(is_v2)
+        self._refresh_sidewall1_status(recipe)
+
+    def _refresh_sidewall1_status(self, recipe: Path, restore_inset: bool = False):
+        is_v2 = self._selected_version() == 'V2'
+        status = self.status['sidewall1']
+        payload = {}
+        if recipe.is_file():
+            try:
+                payload = json.loads(recipe.read_text(encoding='utf-8'))
+                if not isinstance(payload, dict):
+                    payload = {}
+            except (OSError, ValueError):
+                pass
+        if is_v2:
+            valid = payload.get('recipe_version') == 'V2' and payload.get('schema') == 'sidewall1_new_2'
+            verified = valid and payload.get('verification_passed') is True
+            status.setText('Created (V2)' if valid else 'Not created (V2)')
+            height = payload.get('one_rev_height', '—') if valid else '—'
+            text = 'PASS (saved recipe)' if verified else ('Existing recipe; verification not recorded' if valid else 'Not run')
+            self._v2_summary.setText(f'V2 verification: {text} | Revolution height: {height} px')
+            diagnostics = recipe.parent / '_v2_diagnostics'
+            self._set_v2_diagnostics(str(diagnostics) if diagnostics.is_dir() else '')
+            status.setStyleSheet('color:#26733a;font:700 8.5pt Segoe UI;' if valid else 'color:#7b7085;font:600 8.5pt Segoe UI;')
+        else:
+            status.setText('Created' if recipe.is_file() else 'Not created')
+            status.setStyleSheet('color:#26733a;font:700 8.5pt Segoe UI;' if recipe.is_file() else 'color:#7b7085;font:600 8.5pt Segoe UI;')
+            if restore_inset:
+                settings = self.setting_widgets['sidewall1']
+                try:
+                    settings['left_edge_inset_px'].setValue(max(0, int(payload.get('left_edge_inset_px', 0))))
+                except (ValueError, TypeError):
+                    settings['left_edge_inset_px'].setValue(0)
+
+    def _set_v2_diagnostics(self, path: str):
+        self._v2_diagnostics_path = Path(path) if path else None
+        self._v2_diagnostics_button.setEnabled(bool(self._v2_diagnostics_path and self._v2_diagnostics_path.is_dir()))
+
+    def _open_v2_diagnostics(self):
+        path = self._v2_diagnostics_path
+        if not path or not path.is_dir():
+            QMessageBox.information(self, 'V2 Diagnostics', 'No V2 diagnostics folder is available yet.')
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))):
+            QMessageBox.warning(self, 'V2 Diagnostics', f'Unable to open folder:\n{path}')
+
     def _browse(self, role: str, key: str, folder_mode: bool):
         current = self.edits[role][key].text().strip()
         if folder_mode:
             value = QFileDialog.getExistingDirectory(self, 'Select folder', current)
         else:
-            if key == 'recipe':
+            if key == 'recipe' and role == 'sidewall1' and self._selected_version() == 'V2':
+                directory = QFileDialog.getExistingDirectory(self, 'Select V2 recipe output folder', str(Path(current).parent))
+                value = str(Path(directory) / self._default_paths(role)[2].name) if directory else ''
+            elif key == 'recipe':
                 value, _ = QFileDialog.getSaveFileName(self, 'Recipe JSON output', current, 'JSON (*.json)')
             else:
                 value, _ = QFileDialog.getOpenFileName(self, 'Select R template', current, 'Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)')
         if value:
             self.edits[role][key].setText(value)
+            if role == 'sidewall1' and key == 'recipe':
+                self._refresh_sidewall1_status(Path(value))
 
     def refresh_context(self):
+        if self._busy:
+            return
         assets = self.template_assets_provider() if self.template_assets_provider else {}
         for role in self.ROLE_LABELS:
             raw, template, recipe = self._default_paths(role)
@@ -528,6 +676,9 @@ class RRecipeCreationPage(QWidget):
             self.edits[role]['raw'].setText(str(raw))
             self.edits[role]['template'].setText(str(provided or template))
             self.edits[role]['recipe'].setText(str(recipe))
+            if role == 'sidewall1':
+                self._refresh_sidewall1_status(recipe, restore_inset=True)
+                continue
             if recipe.is_file():
                 try:
                     payload = json.loads(recipe.read_text(encoding='utf-8'))
@@ -559,10 +710,27 @@ class RRecipeCreationPage(QWidget):
                 self.status[role].setText('Not created')
 
     def _set_busy(self, busy: bool):
+        self._busy = busy
         for button in self.buttons.values():
             button.setEnabled(not busy)
+        self.recipe_version_selector.setEnabled(not busy)
+        self._next_btn.setEnabled(not busy)
+        for button in self._browse_buttons:
+            button.setEnabled(not busy)
+        for fields in self.edits.values():
+            for edit in fields.values():
+                edit.setEnabled(not busy)
+        for role, settings in self.setting_widgets.items():
+            for key, widget in settings.items():
+                disabled_in_v2 = role == 'sidewall1' and key == 'left_edge_inset_px' and self._selected_version() == 'V2'
+                widget.setEnabled(not busy and not disabled_in_v2)
 
     def _create(self, role: str):
+        if self._busy:
+            return
+        if not all(self.edits[role][key].text().strip() for key in ('raw', 'template', 'recipe')):
+            QMessageBox.warning(self, 'R Recipe Creation', 'Select the raw folder, R template and recipe output first.')
+            return
         raw = Path(self.edits[role]['raw'].text().strip())
         template = Path(self.edits[role]['template'].text().strip())
         recipe = Path(self.edits[role]['recipe'].text().strip())
@@ -574,7 +742,9 @@ class RRecipeCreationPage(QWidget):
             return
         self._set_busy(True)
         self.status[role].setText('Creating...')
-        self.log.appendPlainText(f'Creating {self.ROLE_LABELS[role]} fast R recipe...')
+        self.status[role].setStyleSheet('color:#7b7085;font:600 8.5pt Segoe UI;')
+        selected_version = self.recipe_version_selector.currentData() if role == 'sidewall1' and self.recipe_version_selector else 'V1'
+        self.log.appendPlainText(f'Creating {self.ROLE_LABELS[role]} fast R recipe {selected_version}...')
         settings = self.setting_widgets[role]
         worker_kwargs = {
             'sku': self._sku(),
@@ -600,7 +770,20 @@ class RRecipeCreationPage(QWidget):
                 settings['left_edge_inset_px'].value()
             )
 
-        self.worker = FastRecipeWorker(**worker_kwargs)
+        if role == 'sidewall1' and selected_version == 'V2':
+            worker_kwargs.pop('role', None)
+            worker_kwargs.pop('left_edge_inset_px', None)
+            worker_kwargs.update({
+                'fast_score_threshold': float(settings['fast_score_threshold'].value()),
+                'max_golden_candidates': int(settings['max_golden_candidates'].value()),
+            })
+            self._v2_summary.setText('V2 verification: running | Revolution height: —')
+            self._set_v2_diagnostics('')
+            self.log.appendPlainText(f"V2 settings: {worker_kwargs['patch_height']} x {worker_kwargs['patch_width']} px | bootstrap={worker_kwargs['match_threshold']:.2f} | fast={worker_kwargs['fast_score_threshold']:.2f} | candidates={worker_kwargs['max_golden_candidates']}")
+            self.worker = FastRecipeV2Worker(**worker_kwargs)
+            self.worker.diagnosticsReady.connect(self._set_v2_diagnostics)
+        else:
+            self.worker = FastRecipeWorker(**worker_kwargs)
         self.worker.progress.connect(self.log.appendPlainText)
         self.worker.succeeded.connect(lambda result, r=role: self._done(r, result))
         self.worker.failed.connect(lambda error, r=role: self._failed(r, error))
@@ -611,6 +794,19 @@ class RRecipeCreationPage(QWidget):
         self.status[role].setText('Created')
         self.status[role].setStyleSheet('color:#26733a;font:700 8.5pt Segoe UI;border:none;')
         self.edits[role]['recipe'].setText(str(result.get('recipe_path', '')))
+        if role == 'sidewall1' and result.get('recipe_version') == 'V2':
+            anchor = result.get('r_anchor') or {}
+            height = anchor.get('one_rev_height', '—')
+            report = result.get('verification_report') or {}
+            cases = report.get('cases', [])
+            passed = sum(bool(c.get('ok')) for c in cases)
+            self.status[role].setText('Created (V2)')
+            self._v2_summary.setText(f'V2 verification: PASS ({passed}/{len(cases)}) | Revolution height: {height} px')
+            self._set_v2_diagnostics(result.get('diagnostics_folder', ''))
+            self.log.appendPlainText(f"Created: {result.get('recipe_path')} | V2 verification PASS ({passed}/{len(cases)}) | R1={anchor.get('R1_top_y')} | R2={anchor.get('R2_top_y')} | revolution={height} px")
+            self.recipeSaved.emit(role, result)
+            QMessageBox.information(self, 'R Recipe Creation', f"Sidewall 1 V2 recipe verified successfully.\nRevolution height: {height} px\n\n{result.get('recipe_path')}")
+            return
         if role == 'sidewall2':
             edge_summary = (
                 f"left outset={result.get('left_edge_outset_px', 0)} px | "
@@ -623,7 +819,8 @@ class RRecipeCreationPage(QWidget):
 
         self.log.appendPlainText(
             f"Created: {result.get('recipe_path')} | "
-            f"detector={result.get('detector_variant', '-')} | "
+            f"version={result.get('recipe_version', 'V1')} | "
+            f"detector={result.get('detector_variant', result.get('recipe_engine', '-'))} | "
             f"verify score={result.get('verify_score', 0):.4f} | "
             f"production fast bands={result.get('runtime_fast_band_count', 0)} | "
             f"{edge_summary}"
@@ -634,6 +831,8 @@ class RRecipeCreationPage(QWidget):
     def _failed(self, role: str, error: str):
         self._set_busy(False)
         self.status[role].setText('Failed')
+        if role == 'sidewall1' and self._selected_version() == 'V2':
+            self._v2_summary.setText('V2 verification: FAILED / not accepted | Revolution height: —')
         self.status[role].setStyleSheet('color:#b43b2f;font:700 8.5pt Segoe UI;border:none;')
         self.log.appendPlainText(error)
         QMessageBox.critical(self, 'R Recipe Creation Error', error)

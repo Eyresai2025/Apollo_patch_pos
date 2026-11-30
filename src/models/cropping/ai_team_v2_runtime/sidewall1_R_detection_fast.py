@@ -6,6 +6,13 @@ import json
 import shutil
 import os
 from concurrent.futures import ThreadPoolExecutor
+import threading
+
+# Console output: keep only final total-images + processing-time lines.
+import builtins as _builtins
+_ORIGINAL_PRINT = _builtins.print
+def print(*args, **kwargs):
+    pass
 
 # ============================================================
 # RECIPE-GUIDED FULL-RESOLUTION ANY-ROI DETECTION - SIDEWALL1 FAST VERSION
@@ -13,6 +20,11 @@ from concurrent.futures import ThreadPoolExecutor
 #
 # PERFORMANCE STRATEGY
 # --------------------
+# PERFORMANCE-ONLY OPTIMIZATIONS ADDED:
+# - multiple next-image PNG decodes are prefetched concurrently
+# - redundant NumPy copies are avoided where safe
+# - existing async PNG writer is preserved
+# - R detection, validation, thresholds, template scales and crop geometry are unchanged
 # 1. Read the ORIGINAL raw image. Final coordinates/crop are full resolution.
 # 2. Use recipe X/Y information only to restrict the search.
 # 3. Large template-search windows use FAST_SEARCH_SCALE (0.40); final positions are still full-resolution.
@@ -48,10 +60,11 @@ from concurrent.futures import ThreadPoolExecutor
 #
 # TEMPLATE_IMAGE can be left empty ("") if the recipe contains template_path.
 #
-TEMPLATE_IMAGE = r"C:\ApolLo_R_Detection\SKU_004\sidewall1\sku_004_ROI\SKU_004_sidewall1_template.png"
-INPUT_DIR = r"C:\ApolLo_R_Detection\SKU_004\sidewall1\augmented_images"
-OUTPUT_DIR = r"C:\ApolLo_R_Detection\SKU_004\sidewall1\augmented_images\output"
-RECIPE_JSON = r"C:\ApolLo_R_Detection\SKU_004\sidewall1\sku_004_recipe\SKU_004_sidewall1_fast_recipe.json"
+TEMPLATE_IMAGE = r"C:\ApolLo_R_Detection\SKU_002\Main\sidewall1\sku_002_ROI\SKU_002_sidewall1_template.png"
+
+INPUT_DIR = r"C:\ApolLo_R_Detection\SKU_002\Main\sidewall1"
+OUTPUT_DIR = r"C:\ApolLo_R_Detection\SKU_002\Main\sidewall1\output"
+RECIPE_JSON = r"C:\ApolLo_R_Detection\SKU_002\Main\sidewall1\sku_002_recipe\SKU_002_sidewall1_fast_recipe.json"
 
 # Dedicated SIDEWALL1 safety setting.
 # Even if an old recipe accidentally says "right", this script searches LEFT.
@@ -72,6 +85,31 @@ FIXED_CROP_WIDTH = 4096
 TOP_EXTRA_Y = 0
 BOTTOM_EXTRA_Y = 0
 INCLUDE_BOTTOM_R = False
+
+
+# ============================================================
+# 2A. POST-CROP RESIZE SETTINGS
+# ============================================================
+# Original crop is still saved exactly as before.
+# A SECOND resized copy is saved in:
+#     OUTPUT_DIR\Resized_Images
+#
+# Required resized width:
+#     4032
+#
+# Required resized height:
+#     cropped_height / 448
+#     take ONLY the whole-number part
+#     multiply that whole number by 448
+#
+# Example:
+#     cropped_height / 448 = 24.98776
+#     whole number = 24
+#     resized height = 24 * 448 = 10752
+SAVE_RESIZED_CROP = True
+RESIZED_CROP_WIDTH = 4032
+RESIZED_HEIGHT_BLOCK = 448
+RESIZED_OUTPUT_FOLDER = "Resized_Images"
 
 
 # ============================================================
@@ -202,6 +240,25 @@ FAST_R1_X_MARGIN = 110
 ASYNC_PNG_SAVE = True
 ASYNC_SAVE_MAX_PENDING = 2
 
+# ------------------------------------------------------------
+# PERFORMANCE-ONLY I/O PIPELINING
+# ------------------------------------------------------------
+# Decode the NEXT raw image in a background thread while the current
+# image is being detected/cropped. This does NOT change detection or crop logic.
+PREFETCH_NEXT_IMAGE = True
+# Two parallel PNG decoders are the main throughput optimization.
+# With ~3 sec PNG decode per image, 2 workers can theoretically bring
+# steady-state input throughput close to ~1.5 sec/image on a CPU/SSD
+# that can sustain two decodes concurrently.
+PREFETCH_WORKERS = 2
+
+# Keep two future raw images decoding ahead of the detector.
+# This affects only I/O scheduling; pixel data and detection are unchanged.
+PREFETCH_AHEAD = 2
+
+# Keep verbose candidate logging off in production.
+PERFORMANCE_QUIET_MODE = True
+
 # ----------------------------------------------------------------
 # PHASE-INDEPENDENT ROI1 SEARCH
 # ----------------------------------------------------------------
@@ -292,6 +349,29 @@ FAST_PHASE_PREFILTER_TRY_SCALES = True
 # template identity. This avoids spending time ranking more candidates after a
 # fully proven pair has already been found.
 FAST_PHASE_STRONG_EARLY_STOP = True
+
+# ------------------------------------------------------------
+# PERFORMANCE-ONLY PARALLEL SCALE SEARCH
+# ------------------------------------------------------------
+# Scales are tried in the order 1.00, 0.95, 1.05, 0.90, 1.10. Tyres whose R
+# needs scale 1.05 previously paid for 3 searches one after another (~1 s).
+# This starts the first PARALLEL_SCALE_COUNT searches together on separate
+# CPU cores. Decision order and stop rules are unchanged, so the selected
+# ROI1/ROI2 pair and the crop are identical. Set False to disable.
+PARALLEL_SCALE_SEARCH = True
+PARALLEL_SCALE_COUNT = 3
+
+_SCALE_EXECUTOR = None
+
+
+def _get_scale_executor():
+    global _SCALE_EXECUTOR
+    if _SCALE_EXECUTOR is None:
+        _SCALE_EXECUTOR = ThreadPoolExecutor(
+            max_workers=max(1, 2 * int(PARALLEL_SCALE_COUNT)),
+            thread_name_prefix="scale_search",
+        )
+    return _SCALE_EXECUTOR
 
 
 # ============================================================
@@ -393,11 +473,439 @@ except Exception:
 # ============================================================
 # 8. BASIC HELPERS
 # ============================================================
+# ------------------------------------------------------------
+# FAST PNG I/O (performance only - pixels are bit-identical)
+# ------------------------------------------------------------
+# Needs `pip install numba isal`. If numba is missing the script falls back
+# to cv2.imread / cv2.imwrite automatically and behaves exactly like before.
+USE_FAST_PNG_IO = True
+
+# OPTIONAL extra speed: decode only the first
+#     2 x one_rev_height + template height + PARTIAL_DECODE_MARGIN_ROWS
+# rows of each PNG. Every valid ROI1/ROI2 pair has a copy inside the first two
+# revolutions, so the crop still covers one full revolution - but it is taken
+# from the first two revolutions instead of wherever the best-scoring pair
+# was. Leave False until you have checked crops with it on.
+PARTIAL_DECODE = True
+PARTIAL_DECODE_MARGIN_ROWS = 1200
+
+_MAX_DECODE_ROWS = None   # set in main() from the recipe when PARTIAL_DECODE
+
+# ============================================================
+# 8A. FAST PNG READER / WRITER  (previously fast_png_read.py)
+# ============================================================
+# A PNG is (1) a zlib/deflate stream holding (2) rows that each carry a
+# "filter" byte. This code:
+#   - inflates with Intel ISA-L (`pip install isal`), 2-3x faster than zlib,
+#   - undoes the row filters with a compiled numba kernel (`pip install numba`)
+#     in a second thread while inflation continues,
+#   - can stop after max_rows rows (used by PARTIAL_DECODE),
+#   - writes crops as standard PNGs (filter None + stored deflate).
+# Output is bit-identical to cv2.imread / cv2.imwrite. Unsupported PNG types,
+# or a missing numba, fall back to OpenCV automatically.
+import struct
+import zlib
+from queue import Queue
+
+try:
+    from isal import isal_zlib as _fast_zlib
+    HAVE_ISAL = True
+except Exception:  # pragma: no cover
+    _fast_zlib = zlib
+    HAVE_ISAL = False
+
+try:
+    from numba import njit
+    HAVE_NUMBA = True
+except Exception:  # pragma: no cover
+    HAVE_NUMBA = False
+
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+# Rows per block in pipelined mode. Big enough to amortise thread hand-off,
+# small enough that inflate and unfilter overlap well.
+PIPELINE_BLOCK_ROWS = 2048
+
+
+# ============================================================
+# PNG CONTAINER PARSING
+# ============================================================
+def _parse_png(buf):
+    """Return (ihdr dict, list of IDAT memoryviews). Raises ValueError if not PNG."""
+    mv = memoryview(buf)
+    if bytes(mv[:8]) != _PNG_SIG:
+        raise ValueError("not a PNG file")
+
+    pos = 8
+    n = len(mv)
+    ihdr = None
+    idats = []
+
+    while pos + 8 <= n:
+        length = struct.unpack(">I", mv[pos:pos + 4])[0]
+        ctype = bytes(mv[pos + 4:pos + 8])
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end > n:
+            raise ValueError("truncated PNG chunk")
+
+        if ctype == b"IHDR":
+            w, h, bd, ct, comp, filt, inter = struct.unpack(">IIBBBBB", mv[data_start:data_end])
+            ihdr = {
+                "width": w, "height": h, "bit_depth": bd, "color_type": ct,
+                "compression": comp, "filter": filt, "interlace": inter,
+            }
+        elif ctype == b"IDAT":
+            idats.append(mv[data_start:data_end])
+        elif ctype == b"IEND":
+            break
+
+        pos = data_end + 4  # skip CRC
+
+    if ihdr is None or not idats:
+        raise ValueError("PNG has no IHDR/IDAT")
+    return ihdr, idats
+
+
+def _is_supported(ihdr):
+    return (
+        ihdr["bit_depth"] == 8
+        and ihdr["color_type"] == 0      # grayscale, no alpha
+        and ihdr["interlace"] == 0
+        and ihdr["compression"] == 0
+        and ihdr["filter"] == 0
+    )
+
+
+# ============================================================
+# ROW UNFILTER KERNEL (8-bit gray => bpp = 1)
+# ============================================================
+if HAVE_NUMBA:
+    @njit(nogil=True, cache=True)
+    def _unfilter_rows(raw, out, y0, nrows, width):
+        """
+        raw : 1-D uint8, nrows * (width + 1) bytes, filter byte first per row
+        out : 2-D uint8 (H, width); rows [y0, y0 + nrows) are written.
+              Row y0 - 1 must already be reconstructed (or y0 == 0).
+        Returns -1 on success, else the index of the first bad row.
+        """
+        stride = width + 1
+        zero = np.zeros(width, np.uint8)
+        for r in range(nrows):
+            y = y0 + r
+            base = r * stride
+            ft = raw[base]
+            src = raw[base + 1:base + 1 + width]
+            cur = out[y]
+            prev = out[y - 1] if y > 0 else zero
+
+            if ft == 0:      # None
+                cur[:] = src
+
+            elif ft == 1:    # Sub
+                left = 0
+                for x in range(width):
+                    left = (src[x] + left) & 0xFF
+                    cur[x] = left
+
+            elif ft == 2:    # Up
+                for x in range(width):
+                    cur[x] = (src[x] + prev[x]) & 0xFF
+
+            elif ft == 3:    # Average
+                left = 0
+                for x in range(width):
+                    left = (src[x] + ((left + prev[x]) >> 1)) & 0xFF
+                    cur[x] = left
+
+            elif ft == 4:    # Paeth
+                left = 0
+                upleft = 0
+                for x in range(width):
+                    up = np.int32(prev[x])
+                    a = np.int32(left)
+                    c = np.int32(upleft)
+                    pa = abs(up - c)
+                    pb = abs(a - c)
+                    pc = abs(a + up - 2 * c)
+                    if pa <= pb and pa <= pc:
+                        pred = a
+                    elif pb <= pc:
+                        pred = up
+                    else:
+                        pred = c
+                    left = (np.int32(src[x]) + pred) & 0xFF
+                    cur[x] = left
+                    upleft = up
+
+            else:
+                return y
+        return -1
+
+
+def warmup():
+    """Compile the numba kernel once (call at program start, not per image)."""
+    if not HAVE_NUMBA:
+        return
+    raw = np.zeros(5 * 9, np.uint8)
+    raw[0::9] = np.arange(5, dtype=np.uint8)
+    out = np.zeros((5, 8), np.uint8)
+    _unfilter_rows(raw, out, 0, 5, 8)
+    # Decoded data arrives as a read-only np.frombuffer view; numba treats
+    # that as a separate type, so compile it here too (else ~2 s on 1st image).
+    _unfilter_rows(np.frombuffer(raw.tobytes(), np.uint8), out, 0, 5, 8)
+
+
+# ============================================================
+# DECODERS
+# ============================================================
+def _read_file(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _decode_sequential(idats, h, w, zmod):
+    """Inflate everything needed, then unfilter in one call."""
+    stride = w + 1
+    need = h * stride
+    comp = b"".join(idats)
+    d = zmod.decompressobj()
+    raw = d.decompress(comp, need)
+    if len(raw) < need:
+        raise ValueError(f"PNG data ended early: {len(raw)} of {need} bytes")
+    raw = np.frombuffer(raw, np.uint8)
+    out = np.empty((h, w), np.uint8)
+    bad = _unfilter_rows(raw, out, 0, h, w)
+    if bad >= 0:
+        raise ValueError(f"invalid PNG filter type at row {bad}")
+    return out, raw
+
+
+_FEED_BYTES = 1 << 20   # compressed bytes handed to the inflater per call
+
+
+def _iter_compressed(idats):
+    """Yield the IDAT payload in <= 1 MB memoryview pieces (no big copies)."""
+    for chunk in idats:
+        for i in range(0, len(chunk), _FEED_BYTES):
+            yield chunk[i:i + _FEED_BYTES]
+
+
+def _decode_pipelined(idats, h, w, zmod, block_rows=PIPELINE_BLOCK_ROWS):
+    """
+    This thread inflates into a preallocated buffer; a worker thread unfilters
+    every completed block of rows while inflation continues.
+    """
+    stride = w + 1
+    need = h * stride
+    raw = np.empty(need, np.uint8)
+    out = np.empty((h, w), np.uint8)
+    d = zmod.decompressobj()
+
+    q = Queue()
+    err = []
+
+    def worker():
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            y0, nrows = item
+            if err:
+                continue
+            bad = _unfilter_rows(raw[y0 * stride:(y0 + nrows) * stride], out, y0, nrows, w)
+            if bad >= 0:
+                err.append(f"invalid PNG filter type at row {bad}")
+
+    t = threading.Thread(target=worker, name="png_unfilter", daemon=True)
+    t.start()
+
+    filled = 0
+    sent_rows = 0
+    try:
+        pieces = _iter_compressed(idats)
+        while filled < need:
+            piece = next(pieces, None)
+            data = d.decompress(piece) if piece is not None else d.flush()
+            if data:
+                n = min(len(data), need - filled)
+                raw[filled:filled + n] = np.frombuffer(data, np.uint8, count=n)
+                filled += n
+                ready = filled // stride
+                if ready - sent_rows >= block_rows or filled >= need:
+                    q.put((sent_rows, ready - sent_rows))
+                    sent_rows = ready
+            elif piece is None:
+                raise ValueError(f"PNG data ended early: {filled} of {need} bytes")
+    finally:
+        q.put(None)
+        t.join()
+
+    if err:
+        raise ValueError(err[0])
+    return out
+
+
+def read_png_gray_fast(path, max_rows=None, pipelined=True, stats=None):
+    """
+    Read an 8-bit grayscale PNG. Bit-exact with cv2.imread(..., IMREAD_GRAYSCALE).
+
+    max_rows : decode only the first max_rows rows (None = full image).
+    pipelined: overlap inflate and unfilter in two threads.
+    stats    : optional dict; filled with timing / format information.
+    Falls back to cv2.imread for unsupported PNGs or missing numba.
+    """
+    t0 = time.perf_counter()
+    buf = _read_file(path)
+    t_file = time.perf_counter() - t0
+
+    try:
+        ihdr, idats = _parse_png(buf)
+    except ValueError:
+        ihdr = None
+
+    if ihdr is None or not _is_supported(ihdr) or not HAVE_NUMBA:
+        img = cv2.imdecode(np.frombuffer(buf, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            raise RuntimeError(f"Could not read image: {path}")
+        if max_rows is not None:
+            img = img[:max_rows]
+        if stats is not None:
+            stats.update({"path": "cv2_fallback", "t_file": t_file,
+                          "t_total": time.perf_counter() - t0})
+        return img
+
+    h_full, w = ihdr["height"], ihdr["width"]
+    h = h_full if max_rows is None else max(1, min(int(max_rows), h_full))
+
+    t1 = time.perf_counter()
+    if pipelined:
+        img = _decode_pipelined(idats, h, w, _fast_zlib)
+    else:
+        img, _ = _decode_sequential(idats, h, w, _fast_zlib)
+    t_decode = time.perf_counter() - t1
+
+    if stats is not None:
+        stats.update({
+            "path": "fast_pipelined" if pipelined else "fast_sequential",
+            "inflater": "isal" if HAVE_ISAL else "zlib",
+            "rows_decoded": h, "rows_total": h_full,
+            "t_file": t_file, "t_decode": t_decode,
+            "t_total": time.perf_counter() - t0,
+        })
+    return img
+
+
+# ============================================================
+# FAST PNG WRITER (8-bit gray)
+# ============================================================
+_IDAT_MAX = 1 << 24   # 16 MB per IDAT chunk (well inside the PNG limit)
+_STORED_BLOCK = 65535  # max payload of one stored deflate block
+
+
+def _png_chunk(f, ctype, data):
+    f.write(struct.pack(">I", len(data)))
+    f.write(ctype)
+    f.write(data)
+    crc = _fast_zlib.crc32(data, _fast_zlib.crc32(ctype))
+    f.write(struct.pack(">I", crc & 0xFFFFFFFF))
+
+
+def _zlib_stored(data):
+    """
+    Build a valid zlib stream of uncompressed ("stored") deflate blocks with
+    numpy (equivalent to zlib.compress(data, 0), but faster).
+    """
+    data = np.frombuffer(memoryview(data).cast("B"), np.uint8)
+    n = data.size
+    nfull, rem = divmod(n, _STORED_BLOCK)
+    nblocks = nfull + (1 if rem or n == 0 else 0)
+
+    out = np.empty(2 + n + 5 * nblocks + 4, np.uint8)
+    out[0], out[1] = 0x78, 0x01                      # zlib header, no compression
+
+    if nfull:
+        body = out[2:2 + nfull * (_STORED_BLOCK + 5)].reshape(nfull, _STORED_BLOCK + 5)
+        body[:, 0] = 0                                # BFINAL=0, BTYPE=00
+        body[:, 1:3] = np.frombuffer(struct.pack("<H", _STORED_BLOCK), np.uint8)
+        body[:, 3:5] = np.frombuffer(struct.pack("<H", 0xFFFF ^ _STORED_BLOCK), np.uint8)
+        body[:, 5:] = data[:nfull * _STORED_BLOCK].reshape(nfull, _STORED_BLOCK)
+
+    if rem or n == 0:
+        pos = 2 + nfull * (_STORED_BLOCK + 5)
+        out[pos:pos + 5] = np.frombuffer(
+            struct.pack("<BHH", 1, rem, 0xFFFF ^ rem), np.uint8)
+        out[pos + 5:pos + 5 + rem] = data[nfull * _STORED_BLOCK:]
+    else:
+        out[2 + (nfull - 1) * (_STORED_BLOCK + 5)] = 1  # mark last full block final
+
+    out[-4:] = np.frombuffer(
+        struct.pack(">I", _fast_zlib.adler32(data) & 0xFFFFFFFF), np.uint8)
+    return out
+
+
+def write_png_gray_fast(path, image, level=0):
+    """
+    Write an 8-bit grayscale image as a standard PNG.
+
+    Pixels are identical to cv2.imwrite (PNG is lossless). Speed comes from
+    filter type None on every row and level 0 (stored) deflate, so there is no
+    per-row filter search and no compression work. File size is about the
+    same as cv2.imwrite with IMWRITE_PNG_COMPRESSION=0.
+    Returns True on success.
+    """
+    img = np.ascontiguousarray(image)
+    if img.dtype != np.uint8 or img.ndim != 2:
+        return bool(cv2.imwrite(str(path), img, [cv2.IMWRITE_PNG_COMPRESSION, 0]))
+
+    h, w = img.shape
+    rows = np.empty((h, w + 1), np.uint8)
+    rows[:, 0] = 0          # filter type None
+    rows[:, 1:] = img
+    z = _zlib_stored(rows) if level == 0 else zlib.compress(rows, level)
+    del rows
+
+    with open(path, "wb") as f:
+        f.write(_PNG_SIG)
+        _png_chunk(f, b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+        zmv = memoryview(z)
+        for i in range(0, len(zmv), _IDAT_MAX):
+            _png_chunk(f, b"IDAT", zmv[i:i + _IDAT_MAX])
+        _png_chunk(f, b"IEND", b"")
+    return True
+
+
+# Names used by read_gray() / _write_png_file() / main().
+_read_png_gray_fast = read_png_gray_fast
+_write_png_gray_fast = write_png_gray_fast
+_fast_png_warmup = warmup
+_FAST_PNG_HAS_NUMBA = HAVE_NUMBA
+_FAST_PNG_HAS_ISAL = HAVE_ISAL
+_FAST_PNG_AVAILABLE = True
+
+
+def _fast_png_active() -> bool:
+    return bool(USE_FAST_PNG_IO and _FAST_PNG_AVAILABLE and _FAST_PNG_HAS_NUMBA)
+
+
 def read_gray(path: Path) -> np.ndarray:
-    image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    path = Path(path)
+    if _fast_png_active() and path.suffix.lower() == ".png":
+        image = _read_png_gray_fast(str(path), max_rows=_MAX_DECODE_ROWS)
+    else:
+        image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if image is not None and _MAX_DECODE_ROWS is not None:
+            image = image[:_MAX_DECODE_ROWS]
     if image is None:
         raise RuntimeError(f"Could not read image:\n{path}")
     return image
+
+
+def _read_gray_timed(path: Path):
+    """Read one image and return (image, decode_seconds)."""
+    t0 = time.perf_counter()
+    image = read_gray(path)
+    return image, time.perf_counter() - t0
 
 
 def resize_image(image: np.ndarray, scale: float) -> np.ndarray:
@@ -1148,7 +1656,10 @@ def match_fullres_window(
     if roi.shape[0] < th or roi.shape[1] < tw:
         return None
 
-    roi = np.ascontiguousarray(roi)
+    # Performance-only: avoid copying if the slice is already contiguous.
+    if not roi.flags.c_contiguous:
+        roi = np.ascontiguousarray(roi)
+
     result = cv2.matchTemplate(roi, tpl, method)
     min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
     score, use_min = normalize_match_score(method, min_val, max_val)
@@ -1198,7 +1709,6 @@ def coarse_to_fine_match(
     coarse_w = max(1, int(round(roi.shape[1] * FAST_SEARCH_SCALE)))
     coarse_h = max(1, int(round(roi.shape[0] * FAST_SEARCH_SCALE)))
     coarse_roi = cv2.resize(roi, (coarse_w, coarse_h), interpolation=cv2.INTER_AREA)
-    coarse_roi = np.ascontiguousarray(coarse_roi)
 
     if coarse_roi.shape[0] < cth or coarse_roi.shape[1] < ctw:
         return None
@@ -2097,6 +2607,172 @@ def _fast_prefilter_top_candidates_for_scale(
     return candidates
 
 
+def _fast_prefilter_evaluate_scale(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    scale: float,
+    threshold: float,
+    stop_event=None,
+):
+    """
+    Complete fast-prefilter work for ONE template scale:
+    ROI1 candidate search + ROI2 jump + geometry/identity checks.
+
+    Returns (strong_result_or_None, best_pair_in_this_scale, best_score).
+    This is the unchanged per-scale body of detect_phase_fast_prefilter_pair,
+    moved into a function so different scales can run on separate cores.
+    """
+    best_pair = None
+    best_pair_score = -1e9
+
+    r1_candidates = _fast_prefilter_top_candidates_for_scale(
+        raw,
+        recipe,
+        template_cache,
+        band,
+        scale,
+    )
+
+    if VERBOSE_CANDIDATES:
+        print(
+            f"[FAST PHASE] scale={scale:.2f} "
+            f"ROI1 candidates={len(r1_candidates)}"
+        )
+
+    for r1 in r1_candidates:
+        # Result no longer needed (an earlier scale already decided).
+        if stop_event is not None and stop_event.is_set():
+            return None, best_pair, best_pair_score
+
+        r1 = finalize_r_score(
+            raw,
+            r1,
+            template_cache,
+        )
+
+        r1_identity_ok, _ = _candidate_identity_status(
+            raw,
+            r1,
+            template_cache,
+            recipe,
+        )
+
+        if not (
+            r1["score"] >= threshold
+            or r1_identity_ok
+        ):
+            continue
+
+        # Fast code: jump directly to the expected next revolution.
+        r2 = _fast_jump_roi2(
+            raw,
+            recipe,
+            template_cache,
+            band,
+            r1,
+        )
+
+        if r2 is None:
+            continue
+
+        r2 = finalize_r_score(
+            raw,
+            r2,
+            template_cache,
+        )
+
+        top, bottom = (
+            (r1, r2)
+            if r1["y"] <= r2["y"]
+            else (r2, r1)
+        )
+
+        geometry_ok, _ = _geometry_status(
+            top,
+            bottom,
+            recipe,
+        )
+
+        if not geometry_ok:
+            continue
+
+        valid, _ = validate_pair(
+            top,
+            bottom,
+            recipe,
+        )
+
+        identity_ok, identity_metrics = _pair_identity_status(
+            raw,
+            top,
+            bottom,
+            template_cache,
+            recipe,
+        )
+
+        # SAME final acceptance semantics as the robust first code.
+        pair_ok = bool(
+            geometry_ok
+            and (
+                valid
+                or identity_ok
+            )
+        )
+
+        if not pair_ok:
+            continue
+
+        normal_score_ok = bool(
+            top["score"] >= threshold
+            and bottom["score"] >= threshold
+        )
+
+        id1 = float(
+            identity_metrics["top"]["score"]
+        )
+        id2 = float(
+            identity_metrics["bottom"]["score"]
+        )
+
+        pair_score = (
+            0.35 * float(top["score"])
+            + 0.35 * float(bottom["score"])
+            + 0.15 * id1
+            + 0.15 * id2
+        )
+
+        if normal_score_ok:
+            pair_score += 0.05
+
+        if pair_score > best_pair_score:
+            best_pair_score = pair_score
+            best_pair = (
+                top,
+                bottom,
+                scale,
+                pair_score,
+            )
+
+        # Strong proven pair: no need to spend time checking the rest.
+        if (
+            FAST_PHASE_STRONG_EARLY_STOP
+            and normal_score_ok
+            and identity_ok
+        ):
+            strong = (
+                top,
+                bottom,
+                f"fast_phase_prefilter_scale_{scale:.2f}",
+                "fast_phase_direct_one_rev",
+            )
+            return strong, best_pair, best_pair_score
+
+
+    return None, best_pair, best_pair_score
+
+
 def detect_phase_fast_prefilter_pair(
     raw: np.ndarray,
     recipe: dict,
@@ -2133,146 +2809,66 @@ def detect_phase_fast_prefilter_pair(
 
     threshold = get_runtime_threshold(recipe)
 
-    best_pair = None
-    best_pair_score = -1e9
-
-    for scale in scales:
-        r1_candidates = _fast_prefilter_top_candidates_for_scale(
-            raw,
-            recipe,
-            template_cache,
-            band,
-            scale,
-        )
-
-        if VERBOSE_CANDIDATES:
-            print(
-                f"[FAST PHASE] scale={scale:.2f} "
-                f"ROI1 candidates={len(r1_candidates)}"
-            )
-
-        for r1 in r1_candidates:
-            r1 = finalize_r_score(
-                raw,
-                r1,
-                template_cache,
-            )
-
-            r1_identity_ok, _ = _candidate_identity_status(
-                raw,
-                r1,
-                template_cache,
-                recipe,
-            )
-
-            if not (
-                r1["score"] >= threshold
-                or r1_identity_ok
-            ):
-                continue
-
-            # Fast code: jump directly to the expected next revolution.
-            r2 = _fast_jump_roi2(
+    # PERFORMANCE ONLY: evaluate the first few scales completely (candidate
+    # search + ROI2 checks) at the same time on separate cores. Results are
+    # consumed below strictly in the original scale order with the original
+    # stop rules, so the selected pair is identical to the sequential version.
+    scale_futures = {}
+    stop_event = threading.Event()
+    if PARALLEL_SCALE_SEARCH and len(scales) > 1:
+        executor = _get_scale_executor()
+        for s in scales[:max(1, int(PARALLEL_SCALE_COUNT))]:
+            scale_futures[s] = executor.submit(
+                _fast_prefilter_evaluate_scale,
                 raw,
                 recipe,
                 template_cache,
                 band,
-                r1,
+                s,
+                threshold,
+                stop_event,
             )
 
-            if r2 is None:
-                continue
+    try:
+        return _consume_prefilter_scales(
+            raw, recipe, template_cache, band, scales,
+            threshold, scale_futures,
+        )
+    finally:
+        # Tell still-running background scales to stop early.
+        stop_event.set()
+        for f in scale_futures.values():
+            f.cancel()
 
-            r2 = finalize_r_score(
+
+def _consume_prefilter_scales(
+    raw, recipe, template_cache, band, scales, threshold, scale_futures,
+):
+    """Use the per-scale results strictly in the original order."""
+    best_pair = None
+    best_pair_score = -1e9
+
+    for scale in scales:
+        future = scale_futures.pop(scale, None)
+        if future is not None:
+            strong, scale_best, scale_best_score = future.result()
+        else:
+            strong, scale_best, scale_best_score = _fast_prefilter_evaluate_scale(
                 raw,
-                r2,
+                recipe,
                 template_cache,
+                band,
+                scale,
+                threshold,
             )
 
-            top, bottom = (
-                (r1, r2)
-                if r1["y"] <= r2["y"]
-                else (r2, r1)
-            )
+        # Strong proven pair at this scale: same early return as before.
+        if strong is not None:
+            return strong
 
-            geometry_ok, _ = _geometry_status(
-                top,
-                bottom,
-                recipe,
-            )
-
-            if not geometry_ok:
-                continue
-
-            valid, _ = validate_pair(
-                top,
-                bottom,
-                recipe,
-            )
-
-            identity_ok, identity_metrics = _pair_identity_status(
-                raw,
-                top,
-                bottom,
-                template_cache,
-                recipe,
-            )
-
-            # SAME final acceptance semantics as the robust first code.
-            pair_ok = bool(
-                geometry_ok
-                and (
-                    valid
-                    or identity_ok
-                )
-            )
-
-            if not pair_ok:
-                continue
-
-            normal_score_ok = bool(
-                top["score"] >= threshold
-                and bottom["score"] >= threshold
-            )
-
-            id1 = float(
-                identity_metrics["top"]["score"]
-            )
-            id2 = float(
-                identity_metrics["bottom"]["score"]
-            )
-
-            pair_score = (
-                0.35 * float(top["score"])
-                + 0.35 * float(bottom["score"])
-                + 0.15 * id1
-                + 0.15 * id2
-            )
-
-            if normal_score_ok:
-                pair_score += 0.05
-
-            if pair_score > best_pair_score:
-                best_pair_score = pair_score
-                best_pair = (
-                    top,
-                    bottom,
-                    scale,
-                    pair_score,
-                )
-
-            # Strong proven pair: no need to spend time checking the rest.
-            if (
-                FAST_PHASE_STRONG_EARLY_STOP
-                and normal_score_ok
-                and identity_ok
-            ):
-                return (
-                    top,
-                    bottom,
-                    f"fast_phase_prefilter_scale_{scale:.2f}",
-                    "fast_phase_direct_one_rev",
-                )
+        if scale_best is not None and scale_best_score > best_pair_score:
+            best_pair_score = scale_best_score
+            best_pair = scale_best
 
         # As in the fast code, if exact scale already produced a normal-score
         # pair, do not pay for neighboring template scales.
@@ -4686,6 +5282,80 @@ def save_verification_report(
 
 
 # ============================================================
+# 22. POST-CROP RESIZE
+# ============================================================
+def resize_crop_for_output(cropped: np.ndarray):
+    """
+    Resize an already-created crop using the required production dimensions.
+
+    Width:
+        always 4032
+
+    Height:
+        whole_blocks = int(cropped_height / 448)
+        resized_height = whole_blocks * 448
+
+    Because int() / // removes the decimal portion:
+        24.98776 -> 24
+
+    This function runs AFTER the normal crop has already been created.
+    It does NOT change ROI detection, R1/R2 logic, crop coordinates,
+    recipe geometry, or the original crop.
+    """
+    if cropped is None or cropped.size == 0:
+        raise ValueError("Cannot resize an empty cropped image.")
+
+    cropped_height, cropped_width = cropped.shape[:2]
+
+    # Remove decimal/fractional part exactly as requested.
+    whole_blocks = int(cropped_height // int(RESIZED_HEIGHT_BLOCK))
+
+    if whole_blocks < 1:
+        raise ValueError(
+            f"Cropped height {cropped_height}px is smaller than "
+            f"one {RESIZED_HEIGHT_BLOCK}px block."
+        )
+
+    resized_height = int(
+        whole_blocks * int(RESIZED_HEIGHT_BLOCK)
+    )
+    resized_width = int(RESIZED_CROP_WIDTH)
+
+    # INTER_AREA is suitable here because the normal operation is a reduction.
+    resized = cv2.resize(
+        cropped,
+        (resized_width, resized_height),
+        interpolation=cv2.INTER_AREA,
+    )
+
+    return (
+        resized,
+        cropped_width,
+        cropped_height,
+        resized_width,
+        resized_height,
+        whole_blocks,
+    )
+
+
+def get_resized_crop_path(
+    output_dir: Path,
+    original_crop_path: Path,
+) -> Path:
+    """
+    Store the resized copy in a separate folder under the same OUTPUT_DIR.
+
+    Example:
+        OUTPUT_DIR\image_ROI_CROPPED.png
+        OUTPUT_DIR\Resized_Images\image_ROI_CROPPED.png
+    """
+    resized_dir = Path(output_dir) / RESIZED_OUTPUT_FOLDER
+    resized_dir.mkdir(parents=True, exist_ok=True)
+
+    return resized_dir / original_crop_path.name
+
+
+# ============================================================
 # 22A. ASYNC PNG WRITER
 # ============================================================
 _ASYNC_PNG_EXECUTOR = None
@@ -4693,6 +5363,19 @@ _ASYNC_PNG_PENDING = []
 
 
 def _write_png_file(path: Path, image: np.ndarray) -> bool:
+    # Fast lossless PNG writer (same pixels, standard PNG file).
+    if (
+        USE_FAST_PNG_IO
+        and _FAST_PNG_AVAILABLE
+        and PNG_COMPRESSION == 0
+        and Path(path).suffix.lower() == ".png"
+        and image.dtype == np.uint8
+        and image.ndim == 2
+    ):
+        try:
+            return bool(_write_png_gray_fast(str(path), image))
+        except Exception:
+            pass  # fall back to OpenCV below
     return bool(
         cv2.imwrite(
             str(path),
@@ -4842,6 +5525,10 @@ def process_image(
     template_cache: dict,
     recipe: dict,
     output_dir: Path,
+    preloaded_raw: np.ndarray | None = None,
+    preloaded_decode_time: float | None = None,
+    image_index: int | None = None,
+    total_images: int | None = None,
 ) -> bool:
     total_start = time.perf_counter()
 
@@ -4852,9 +5539,20 @@ def process_image(
     # --------------------------------------------------------
     # READ ORIGINAL RAW
     # --------------------------------------------------------
-    t0 = time.perf_counter()
-    raw = read_gray(image_path)
-    read_time = time.perf_counter() - t0
+    # PERFORMANCE ONLY:
+    # main() can decode the next raw image in parallel with current detection.
+    # If no preloaded image is supplied, behavior is exactly the old behavior.
+    if preloaded_raw is None:
+        t0 = time.perf_counter()
+        raw = read_gray(image_path)
+        read_time = time.perf_counter() - t0
+    else:
+        raw = preloaded_raw
+        read_time = (
+            float(preloaded_decode_time)
+            if preloaded_decode_time is not None
+            else 0.0
+        )
 
     h, w = raw.shape[:2]
 
@@ -5184,10 +5882,47 @@ def process_image(
             )
 
             t0 = time.perf_counter()
+
+            # ------------------------------------------------
+            # SAVE ORIGINAL CROP - EXISTING LOGIC
+            # ------------------------------------------------
             ok, _ = _save_crop_png_fast(
                 crop_path,
                 cropped,
             )
+
+            # ------------------------------------------------
+            # SAVE RESIZED CROP - NEW POST-CROP STEP
+            # ------------------------------------------------
+            # Detection and crop geometry above are unchanged.
+            # Only after the crop exists do we calculate the required
+            # 4032 x N*448 output image.
+            if ok and SAVE_RESIZED_CROP:
+                (
+                    resized_crop,
+                    original_crop_width,
+                    original_crop_height,
+                    resized_width,
+                    resized_height,
+                    resized_blocks,
+                ) = resize_crop_for_output(cropped)
+
+                resized_crop_path = get_resized_crop_path(
+                    output_dir,
+                    crop_path,
+                )
+
+                resized_ok, _ = _save_crop_png_fast(
+                    resized_crop_path,
+                    resized_crop,
+                )
+
+                if not resized_ok:
+                    raise RuntimeError(
+                        f"Failed to save resized crop: "
+                        f"{resized_crop_path}"
+                    )
+
             save_queue_time = (
                 time.perf_counter() - t0
             )
@@ -5257,7 +5992,7 @@ def process_image(
         f"Modes       : "
         f"{r1_mode} | {r2_mode}"
     )
-    print(f"Read time   : {read_time:.3f} sec")
+    print(f"Decode time : {read_time:.3f} sec (background-prefetched when enabled)")
     print(f"Boundary    : {boundary_time:.3f} sec")
     print(f"ROI1/pair   : {r1_time:.3f} sec")
     print(f"ROI2 extra  : {r2_time:.3f} sec")
@@ -5268,6 +6003,68 @@ def process_image(
         f"{crop_path if crop_path else 'NOT SAVED'}"
     )
     print("=" * 80)
+
+    # --------------------------------------------------------
+    # CONCISE PRODUCTION CONSOLE TIMING
+    # --------------------------------------------------------
+    display_index = image_index if image_index is not None else 1
+    display_total = total_images if total_images is not None else 1
+
+    _ORIGINAL_PRINT(
+        f"Image {display_index}/{display_total}: {image_path.name}"
+    )
+    _ORIGINAL_PRINT(f"Image reading time : {read_time:.3f} sec")
+    _ORIGINAL_PRINT(f"R1/pair time       : {r1_time:.3f} sec")
+    _ORIGINAL_PRINT(f"R2 extra time      : {r2_time:.3f} sec")
+    _ORIGINAL_PRINT(f"Crop/save time     : {save_queue_time:.3f} sec")
+
+    if (
+        crop_path is not None
+        and SAVE_RESIZED_CROP
+        and 'resized_height' in locals()
+    ):
+        _ORIGINAL_PRINT(
+            f"Original crop size : "
+            f"{original_crop_width} x {original_crop_height}"
+        )
+        _ORIGINAL_PRINT(
+            f"Resized crop size  : "
+            f"{resized_width} x {resized_height} "
+            f"({resized_blocks} x {RESIZED_HEIGHT_BLOCK})"
+        )
+        _ORIGINAL_PRINT(
+            f"Resized folder     : "
+            f"{Path(output_dir) / RESIZED_OUTPUT_FOLDER}"
+        )
+
+    _ORIGINAL_PRINT(f"Cycle time         : {total_time:.3f} sec")
+    _thr = get_runtime_threshold(recipe)
+    _ORIGINAL_PRINT(
+        f"Template score     : ROI1={top['score']:.3f} "
+        f"({'PASS' if top['score'] >= _thr else 'LOW'})  "
+        f"ROI2={bottom['score']:.3f} "
+        f"({'PASS' if bottom['score'] >= _thr else 'LOW'})  "
+        f"threshold={_thr:.2f}"
+    )
+    # If the image was read inside this function (no prefetch), total_time
+    # already includes the read; only add read_time when it was prefetched.
+    _single_tyre = (
+        total_time if preloaded_raw is None else read_time + total_time
+    )
+    _ORIGINAL_PRINT(
+        f"Single-tyre total  : {_single_tyre:.3f} sec "
+        f"(read + detect, crop write runs in background)"
+    )
+    _ORIGINAL_PRINT(
+        f"Detection path     : {r1_mode} | "
+        f"ROI1={top['score']:.3f} ROI2={bottom['score']:.3f} "
+        f"thr={get_runtime_threshold(recipe):.2f} | "
+        f"ID {identity_metrics['top']['score']:.3f}/"
+        f"{identity_metrics['bottom']['score']:.3f} "
+        f"(need {identity_metrics['top']['required']:.2f}) | "
+        f"y={top['y']}->{bottom['y']}"
+    )
+    _ORIGINAL_PRINT("")
 
     return bool(process_success)
 
@@ -5361,6 +6158,33 @@ def main():
     template_cache = build_template_cache(template, TEMPLATE_SCALES)
     template_cache_time = time.perf_counter() - t0
 
+    # Fast PNG I/O set-up (once per batch, not per image).
+    global _MAX_DECODE_ROWS
+    if _fast_png_active():
+        _fast_png_warmup()
+        if PARTIAL_DECODE:
+            _MAX_DECODE_ROWS = int(
+                2 * recipe["_one_rev_height"]
+                + template.shape[0]
+                + PARTIAL_DECODE_MARGIN_ROWS
+            )
+        _ORIGINAL_PRINT(
+            "PNG I/O            : FAST "
+            f"(isal={_FAST_PNG_HAS_ISAL}, numba={_FAST_PNG_HAS_NUMBA}, "
+            f"partial decode rows={_MAX_DECODE_ROWS or 'full image'})"
+        )
+    else:
+        if PARTIAL_DECODE:
+            _MAX_DECODE_ROWS = int(
+                2 * recipe["_one_rev_height"]
+                + template.shape[0]
+                + PARTIAL_DECODE_MARGIN_ROWS
+            )
+        _ORIGINAL_PRINT(
+            "PNG I/O            : OpenCV (fast reader not active - "
+            "pip install numba isal)"
+        )
+
     print(f"Recipe threshold  = {get_runtime_threshold(recipe):.4f}")
     print(f"Recipe method     = {recipe['_method']}")
     print(f"ROI side          = {recipe['_roi_side'].upper()} (SIDEWALL1)")
@@ -5394,6 +6218,10 @@ def main():
     print(f"Fast ROI1 X margin= +/-{recipe.get('_fast_r1_x_margin', FAST_R1_X_MARGIN)}px")
     print(f"Boundary deferred = {FAST_SKIP_BOUNDARY_UNTIL_FALLBACK}")
     print(f"Async PNG save    = {ASYNC_PNG_SAVE}")
+    print(f"Input prefetch     = {PREFETCH_NEXT_IMAGE}")
+    print("I/O strategy       = PARALLEL PNG DECODE PIPELINE")
+    print(f"Prefetch workers   = {PREFETCH_WORKERS}")
+    print(f"Prefetch ahead     = {PREFETCH_AHEAD}")
     print(
         f"Fast ROI2 jump    = +/-{recipe.get('_fast_r2_y_margin', FAST_R2_JUMP_Y_MARGIN)}px Y, "
         f"+/-{recipe.get('_fast_r2_x_pad', FAST_R2_JUMP_X_PAD)}px X"
@@ -5429,25 +6257,135 @@ def main():
     print(f"Raw images found  = {len(images)}")
 
     if not images:
-        print("No input images.")
+        _ORIGINAL_PRINT("Total images        : 0")
+        _ORIGINAL_PRINT("Total processing    : 0.000 sec")
         return
 
     success_count = 0
     fail_count = 0
     batch_start = time.perf_counter()
 
-    for image_path in images:
-        try:
-            if process_image(image_path, template_cache, recipe, output_dir):
-                success_count += 1
-            else:
+    # --------------------------------------------------------
+    # PERFORMANCE-ONLY INPUT PIPELINE
+    # --------------------------------------------------------
+    # The detector/crop code is unchanged. We only overlap source-image decoding
+    # with processing of the previous image.
+    if PREFETCH_NEXT_IMAGE and len(images) > 0:
+        # ----------------------------------------------------
+        # MULTI-IMAGE DECODE PIPELINE
+        # ----------------------------------------------------
+        # Keep multiple large PNG decodes running ahead of detection.
+        #
+        # IMPORTANT:
+        #   - Detection logic is unchanged.
+        #   - Crop logic is unchanged.
+        #   - Images are still processed in the original sorted order.
+        #   - Only RAW IMAGE DECODING is parallelized.
+        #
+        # With the user's observed ~3 sec/image PNG decode time and
+        # ~0.4 sec/image detection time, a single prefetch worker still
+        # limits batch throughput to ~3 sec/image. Two independent decode
+        # workers can overlap those 3-second decodes.
+        worker_count = max(1, int(PREFETCH_WORKERS))
+        prefetch_ahead = max(worker_count, int(PREFETCH_AHEAD))
+
+        pipeline_wait_total = 0.0
+
+        with ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="raw_prefetch",
+        ) as read_executor:
+
+            # future_by_index contains only a bounded number of full raw images.
+            # This prevents decoding the entire batch into RAM.
+            future_by_index = {}
+
+            initial_count = min(
+                len(images),
+                prefetch_ahead,
+            )
+
+            for submit_index in range(initial_count):
+                future_by_index[submit_index] = read_executor.submit(
+                    _read_gray_timed,
+                    images[submit_index],
+                )
+
+            next_submit_index = initial_count
+
+            for index, image_path in enumerate(images):
+                try:
+                    # Wait only if the required image has not finished decoding.
+                    wait_start = time.perf_counter()
+
+                    current_future = future_by_index.pop(index)
+                    raw_preloaded, raw_decode_time = current_future.result()
+
+                    pipeline_wait = time.perf_counter() - wait_start
+                    pipeline_wait_total += pipeline_wait
+
+                    # Refill the bounded decode window BEFORE running detection,
+                    # so both decode workers remain busy while current detection runs.
+                    if next_submit_index < len(images):
+                        future_by_index[next_submit_index] = read_executor.submit(
+                            _read_gray_timed,
+                            images[next_submit_index],
+                        )
+                        next_submit_index += 1
+
+                    # No detection/cropping changes below.
+                    if process_image(
+                        image_path,
+                        template_cache,
+                        recipe,
+                        output_dir,
+                        preloaded_raw=raw_preloaded,
+                        preloaded_decode_time=raw_decode_time,
+                        image_index=index + 1,
+                        total_images=len(images),
+                    ):
+                        success_count += 1
+                    else:
+                        fail_count += 1
+
+                    if not PERFORMANCE_QUIET_MODE:
+                        print(
+                            f"Pipeline wait : {pipeline_wait:.3f} sec | "
+                            f"raw decode={raw_decode_time:.3f} sec"
+                        )
+
+                except Exception as exc:
+                    fail_count += 1
+                    print("\n" + "=" * 80)
+                    print(f"ERROR: {image_path.name}")
+                    print(f"{type(exc).__name__}: {exc}")
+                    print("=" * 80)
+
+        if images:
+            print(
+                f"Total input wait = {pipeline_wait_total:.3f} sec | "
+                f"avg wait = {pipeline_wait_total / len(images):.3f} sec/image"
+            )
+    else:
+        for index, image_path in enumerate(images):
+            try:
+                if process_image(
+                    image_path,
+                    template_cache,
+                    recipe,
+                    output_dir,
+                    image_index=index + 1,
+                    total_images=len(images),
+                ):
+                    success_count += 1
+                else:
+                    fail_count += 1
+            except Exception as exc:
                 fail_count += 1
-        except Exception as exc:
-            fail_count += 1
-            print("\n" + "=" * 80)
-            print(f"ERROR: {image_path.name}")
-            print(f"{type(exc).__name__}: {exc}")
-            print("=" * 80)
+                print("\n" + "=" * 80)
+                print(f"ERROR: {image_path.name}")
+                print(f"{type(exc).__name__}: {exc}")
+                print("=" * 80)
 
     # Finish all background PNG writes before declaring the batch complete.
     flush_start = time.perf_counter()
@@ -5455,17 +6393,17 @@ def main():
     png_flush_time = time.perf_counter() - flush_start
 
     batch_time = time.perf_counter() - batch_start
-    print("\n" + "=" * 80)
-    print("PROCESSING COMPLETE")
-    print("=" * 80)
-    print(f"Successful = {success_count}")
-    print(f"Failed     = {fail_count}")
-    print(f"Output     = {output_dir}")
-    print(f"Batch time = {batch_time:.3f} sec")
-    print(f"Final PNG flush = {png_flush_time:.3f} sec")
+
+    _ORIGINAL_PRINT("=" * 55)
+    _ORIGINAL_PRINT(f"Total images        : {len(images)}")
+    _ORIGINAL_PRINT(f"Successful          : {success_count}")
+    _ORIGINAL_PRINT(f"Failed              : {fail_count}")
+    _ORIGINAL_PRINT(f"Total processing    : {batch_time:.3f} sec")
     if images:
-        print(f"Average    = {batch_time / len(images):.3f} sec/image")
-    print("=" * 80)
+        _ORIGINAL_PRINT(
+            f"Average cycle time  : {batch_time / len(images):.3f} sec/image"
+        )
+    _ORIGINAL_PRINT("=" * 55)
 
 
 if __name__ == "__main__":

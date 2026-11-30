@@ -31,17 +31,21 @@ from src.COMMON.new_sku_capture_paths import (
 )
 from src.models.template_extracter import TemplateExtractorPage
 from src.models.new_sku_training.training_page import NewSKUTrainingPage
+from src.models.new_sku_training.retrain import ModelRetrainPage
 from src.models.new_sku_training.r_recipe_page import RRecipeCreationPage
 from src.models.new_sku_offset.offset_page import OffsetCalculationPage
 from src.models.cropping.cropping_page import CroppingPage
+from src.models.px_mm_calibration import PxMmCalibrationPage
 from src.models.patch_creation.patch_creation_page import PatchCreationPage
 from src.models.augmentation.augmentation_page import AugmentationPage
 from src.models.feature_thresh.threshold_page import FeatureThresholdPage
 from src.models.new_sku_validation.production_validation_page import ProductionValidationPage
+from src.models.roi_measurement.roi_measurement_page import RoiMeasurementPage
 from src.device.sku_device_profile_store import SKUDeviceProfileStore
 
 try:
     from src.camera.new_sku_software_capture import capture_new_sku_images # type: ignore
+    
 except Exception:
     capture_new_sku_images = None
 
@@ -55,12 +59,14 @@ TAB_IMAGE_PROCESSING = 3
 TAB_R_RECIPE_CREATION = 4
 TAB_OFFSET_CALCULATION = 5
 TAB_CROPPING = 6
-TAB_PATCH_CREATION = 7
-TAB_AUGMENTATION = 8
-TAB_TRAINING = 9
-TAB_FEATURE_THRESHOLD = 10
-TAB_PRODUCTION_VALIDATION = 11
-TAB_SAVE_RECIPE = 12
+TAB_PX_MM_CALIBRATION = 7
+TAB_PATCH_CREATION = 8
+TAB_AUGMENTATION = 9
+TAB_TRAINING = 10
+TAB_FEATURE_THRESHOLD = 11
+TAB_ROI_MEASUREMENT = 12
+TAB_PRODUCTION_VALIDATION = 13
+TAB_SAVE_RECIPE = 14
 
 # Backward-compatible alias used by older helper names.
 TAB_TEMPLATE_EXTRACTOR = TAB_IMAGE_PROCESSING
@@ -73,10 +79,12 @@ WORKFLOW_STEPS = [
     ("r_recipe", "Recipe Creation"),
     ("offset", "Offset"),
     ("cropping", "Cropping"),
+    ("px_mm_calibration", "PX/MM Calibration"),
     ("patch_creation", "Patch Creation"),
     ("augmentation", "Augmentation"),
     ("training", "Training"),
     ("feature_threshold", "Threshold"),
+    ("roi_measurement", "ROI Measurement"),
     ("production_validation", "Validation"),
     ("save_recipe", "Save Recipe"),
 ]
@@ -899,6 +907,7 @@ class NewSKUPage(QWidget):
         self.saved_recipe_result: Optional[Dict[str, Any]] = None
         self.load_machine_btn: Optional[QPushButton] = None
         self.latest_offset_assets: Dict[str, Dict[str, Any]] = {}
+        self.latest_px_mm_calibration_assets: Dict[str, Dict[str, Any]] = {}
         self.latest_training_assets: Dict[str, Dict[str, Any]] = {}
         self.latest_template_assets: Dict[str, Dict[str, Any]] = {}
         self.latest_threshold_assets: Dict[str, Dict[str, Any]] = {}
@@ -926,10 +935,13 @@ class NewSKUPage(QWidget):
         self.r_recipe_page: Optional[RRecipeCreationPage] = None
         self.offset_page: Optional[OffsetCalculationPage] = None
         self.cropping_page: Optional[CroppingPage] = None
+        self.px_mm_calibration_page: Optional[PxMmCalibrationPage] = None
         self.patch_creation_page: Optional[PatchCreationPage] = None
         self.augmentation_page: Optional[AugmentationPage] = None
         self.training_page: Optional[NewSKUTrainingPage] = None
+        self.retrain_page: Optional[ModelRetrainPage] = None
         self.feature_threshold_page: Optional[FeatureThresholdPage] = None
+        self.roi_measurement_page: Optional[RoiMeasurementPage] = None
         self.production_validation_page: Optional[ProductionValidationPage] = None
         self.latest_validation_report: Dict[str, Any] = {}
         self.recipe_page: Optional[QWidget] = None
@@ -1450,6 +1462,7 @@ class NewSKUPage(QWidget):
                 self.capture_workflow_sku_lbl.setText(sku)
             self.latest_template_assets.clear()
             self.latest_offset_assets.clear()
+            self.latest_px_mm_calibration_assets.clear()
             self.latest_training_assets.clear()
             self.latest_threshold_assets.clear()
             self.latest_validation_report.clear()
@@ -1469,10 +1482,13 @@ class NewSKUPage(QWidget):
                 self.r_recipe_page,
                 self.offset_page,
                 self.cropping_page,
+                self.px_mm_calibration_page,
                 self.patch_creation_page,
                 self.augmentation_page,
                 self.training_page,
+                self.retrain_page,
                 self.feature_threshold_page,
+                self.roi_measurement_page,
                 self.production_validation_page,
             ):
                 if page is None:
@@ -1498,11 +1514,14 @@ class NewSKUPage(QWidget):
             self.r_recipe_page,
             self.offset_page,
             self.cropping_page,
+            self.px_mm_calibration_page,
             self.patch_creation_page,
             self.augmentation_page,
             self.training_page,
+            self.retrain_page,
             self.feature_threshold_page,
-            self.production_validation_page,
+            self.roi_measurement_page,
+                self.production_validation_page,
         ):
             refresh = getattr(page, "refresh_context", None)
             if callable(refresh):
@@ -1864,7 +1883,25 @@ class NewSKUPage(QWidget):
         elif cropping_roles > 0 or cropping_partial > 0:
             statuses["cropping"] = "partial"
 
-        # 8. Patch creation
+        # 8. PX / MM calibration
+        pxmm_roles = 0
+        for role in ("sidewall1", "sidewall2", "tread", "innerwall", "bead"):
+            path = (
+                media
+                / "px_mm_calibration"
+                / sku
+                / role
+                / f"{sku}_{role}_px_mm_calibration.json"
+            )
+            if path.is_file():
+                pxmm_roles += 1
+        pxmm_roles = max(pxmm_roles, len(self._collect_px_mm_calibration_assets()))
+        if pxmm_roles >= 5:
+            statuses["px_mm_calibration"] = "completed"
+        elif pxmm_roles:
+            statuses["px_mm_calibration"] = "partial"
+
+        # 9. Patch creation
         patch_roles = 0
         for role in ("sidewall1", "sidewall2", "tread", "innerwall", "bead"):
             root = media / "patch_creation" / sku / role
@@ -1920,7 +1957,12 @@ class NewSKUPage(QWidget):
         elif threshold_roles:
             statuses["feature_threshold"] = "partial"
 
-        # 11. Production validation
+        # ROI Measurement – optional additional New SKU stage.
+        roi_folder = media / "ROI_Measurement" / sku / "Measurements"
+        if roi_folder.is_dir() and any(roi_folder.glob("*_measurement_*.json")):
+            statuses["roi_measurement"] = "completed"
+
+        # 12. Production validation
         validation = dict(self.latest_validation_report or {})
         if validation.get("valid") and _safe_name(validation.get("sku")) == sku:
             statuses["production_validation"] = "completed"
@@ -1955,9 +1997,18 @@ class NewSKUPage(QWidget):
 
     def _save_workflow_state(self) -> None:
         try:
+            if (
+                self.stack is not None
+                and self.retrain_page is not None
+                and self.stack.currentWidget() is self.retrain_page
+            ):
+                current_step = TAB_TRAINING
+            else:
+                current_step = self.stack.currentIndex() if self.stack is not None else 0
+
             self.workflow_service.save_ui_state(
                 sku=_safe_name(self._get_sku_name()),
-                current_step=self.stack.currentIndex() if self.stack is not None else 0,
+                current_step=current_step,
                 statuses=self.workflow_statuses,
                 recipe_doc=self.recipe_doc,
                 saved_recipe=self.saved_recipe_doc,
@@ -2015,7 +2066,17 @@ class NewSKUPage(QWidget):
 
     def _refresh_workflow_header(self) -> None:
         self.workflow_statuses = self._compute_workflow_statuses()
-        active_idx = self.stack.currentIndex() if self.stack is not None else 0
+
+        # Retraining is an auxiliary workspace launched from Training, not a
+        # numbered New-SKU workflow step. Keep the header on Training while it is open.
+        if (
+            self.stack is not None
+            and self.retrain_page is not None
+            and self.stack.currentWidget() is self.retrain_page
+        ):
+            active_idx = TAB_TRAINING
+        else:
+            active_idx = self.stack.currentIndex() if self.stack is not None else 0
 
         for index, button in enumerate(self.tab_buttons):
             key, label = WORKFLOW_STEPS[index]
@@ -2074,6 +2135,8 @@ class NewSKUPage(QWidget):
             return True
 
         key, label = WORKFLOW_STEPS[idx]
+        if key == "roi_measurement":
+            return True
         result = self.workflow_service.validate_step(
             key,
             sku=_safe_name(self._get_sku_name()),
@@ -2161,6 +2224,8 @@ class NewSKUPage(QWidget):
             self.offset_page.refresh_context()
         elif idx == TAB_CROPPING and self.cropping_page is not None:
             self.cropping_page.refresh_context()
+        elif idx == TAB_PX_MM_CALIBRATION and self.px_mm_calibration_page is not None:
+            self.px_mm_calibration_page.refresh_context()
         elif idx == TAB_PATCH_CREATION and self.patch_creation_page is not None:
             self.patch_creation_page.refresh_context()
         elif idx == TAB_AUGMENTATION and self.augmentation_page is not None:
@@ -2169,6 +2234,8 @@ class NewSKUPage(QWidget):
             self.training_page.refresh_context()
         elif idx == TAB_FEATURE_THRESHOLD and self.feature_threshold_page is not None:
             self.feature_threshold_page.refresh_context()
+        elif idx == TAB_ROI_MEASUREMENT and self.roi_measurement_page is not None:
+            self.roi_measurement_page.refresh_context()
         elif idx == TAB_PRODUCTION_VALIDATION and self.production_validation_page is not None:
             self.production_validation_page.refresh_context()
         elif idx == TAB_AXIS_TEACHING:
@@ -2196,7 +2263,7 @@ class NewSKUPage(QWidget):
         summary_row.setSpacing(12)
         self.workflow_summary_sku = QLabel("SKU  •  unknown_sku")
         self.workflow_summary_sku.setObjectName("WorkflowSku")
-        self.workflow_summary_count = QLabel("0 of 13 steps completed  •  0%")
+        self.workflow_summary_count = QLabel("0 of 15 steps completed  •  0%")
         self.workflow_summary_count.setObjectName("WorkflowMeta")
         self.workflow_summary_status = QLabel("Current step  •  SKU Setup")
         self.workflow_summary_status.setObjectName("WorkflowMeta")
@@ -2279,19 +2346,26 @@ class NewSKUPage(QWidget):
         nav_l.setSpacing(6)
 
         self.tab_buttons = []
+        workflow_min_width = 0
         for idx, (_key, name) in enumerate(WORKFLOW_STEPS):
             btn = QPushButton()
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFixedHeight(34)
-            btn.setMinimumWidth(86)
+
+            # PX/MM Calibration needs more room than the short workflow labels.
+            # Keep every label readable instead of clipping the first/last letters.
+            button_min_width = 128 if _key == "px_mm_calibration" else 86
+            btn.setMinimumWidth(button_min_width)
+            workflow_min_width += button_min_width
+
             btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             btn.clicked.connect(lambda checked=False, i=idx: self._switch_tab(i))
             nav_l.addWidget(btn, 1)
             self.tab_buttons.append(btn)
 
-        # Minimum width preserves readable labels. On wide monitors the content
-        # expands normally; on smaller/DPI-scaled displays the scroll bar appears.
-        workflow_nav_content.setMinimumWidth(max(1180, len(WORKFLOW_STEPS) * 86))
+        # Preserve enough width for the longer PX/MM step. On smaller/DPI-scaled
+        # displays the existing horizontal scrollbar remains available.
+        workflow_nav_content.setMinimumWidth(max(1320, workflow_min_width))
         workflow_nav_scroll.setWidget(workflow_nav_content)
         nav_outer.addWidget(workflow_nav_scroll)
         root.addWidget(self.workflow_nav_frame)
@@ -2347,6 +2421,19 @@ class NewSKUPage(QWidget):
             lambda _role, _payload: self._refresh_workflow_header()
         )
         self.cropping_page.continueRequested.connect(
+            lambda: self._switch_tab(TAB_PX_MM_CALIBRATION)
+        )
+
+        self.px_mm_calibration_page = PxMmCalibrationPage(
+            media_path=self.media_path,
+            project_root=str(PROJECT_ROOT),
+            sku_name_provider=self._get_sku_name,
+            parent=self,
+        )
+        self.px_mm_calibration_page.calibrationSaved.connect(
+            self._on_px_mm_calibration_saved
+        )
+        self.px_mm_calibration_page.continueRequested.connect(
             lambda: self._switch_tab(TAB_PATCH_CREATION)
         )
 
@@ -2384,6 +2471,18 @@ class NewSKUPage(QWidget):
             lambda: self._switch_tab(TAB_FEATURE_THRESHOLD)
         )
 
+        # Retrain is an auxiliary Training workspace. It is intentionally not
+        # part of WORKFLOW_STEPS, so all existing TAB_* indices remain unchanged.
+        self.retrain_page = ModelRetrainPage(
+            media_path=self.media_path,
+            project_root=str(PROJECT_ROOT),
+            sku_name_provider=self._get_sku_name,
+            parent=self,
+        )
+        self.training_page.retrainRequested.connect(self._open_retrain_page)
+        self.retrain_page.backRequested.connect(self._close_retrain_page)
+        self.retrain_page.retrainSaved.connect(self._on_retrain_saved)
+
         self.feature_threshold_page = FeatureThresholdPage(
             media_path=self.media_path,
             project_root=str(PROJECT_ROOT),
@@ -2394,9 +2493,14 @@ class NewSKUPage(QWidget):
         )
         self.feature_threshold_page.thresholdSaved.connect(self._on_threshold_saved)
         self.feature_threshold_page.continueRequested.connect(
-            lambda: self._switch_tab(TAB_PRODUCTION_VALIDATION)
+            lambda: self._switch_tab(TAB_ROI_MEASUREMENT)
         )
 
+        self.roi_measurement_page = RoiMeasurementPage(
+            media_path=self.media_path,
+            sku_name_provider=self._get_sku_name,
+            parent=self,
+        )
         self.production_validation_page = ProductionValidationPage(
             media_path=self.media_path,
             sku_name_provider=self._get_sku_name,
@@ -2432,16 +2536,78 @@ class NewSKUPage(QWidget):
         self.stack.addWidget(self.r_recipe_page)
         self.stack.addWidget(self.offset_page)
         self.stack.addWidget(self.cropping_page)
+        self.stack.addWidget(self.px_mm_calibration_page)
         self.stack.addWidget(self.patch_creation_page)
         self.stack.addWidget(self.augmentation_page)
         self.stack.addWidget(self.training_page)
         self.stack.addWidget(self.feature_threshold_page)
+        self.stack.addWidget(self.roi_measurement_page)
         self.stack.addWidget(self.production_validation_page)
         self.stack.addWidget(self.recipe_page)
+
+        # Auxiliary page: append only after the numbered workflow pages.
+        self.stack.addWidget(self.retrain_page)
 
         root.addWidget(self.stack, 1)
         self._sync_workflow_sku(force=True)
         self._switch_tab(TAB_SKU_SETUP)
+
+    def _open_retrain_page(self, role: str, payload: dict) -> None:
+        """Open Retrain as an auxiliary workspace under the Training step."""
+        if self.stack is None or self.retrain_page is None:
+            QMessageBox.warning(
+                self,
+                "Retraining",
+                "The Retraining page is not available.",
+            )
+            return
+
+        data = dict(payload or {})
+        self._sync_workflow_sku()
+
+        self.retrain_page.open_context(
+            role=str(role or "sidewall1"),
+            training_version=str(data.get("training_version") or "v1"),
+            model_path=str(data.get("model_path") or ""),
+        )
+
+        self.stack.setCurrentWidget(self.retrain_page)
+        self._refresh_workflow_header()
+
+        if self.status_lbl is not None:
+            self.status_lbl.setText(
+                f"Retraining workspace opened for "
+                f"{data.get('display_name') or role}."
+            )
+
+    def _close_retrain_page(self) -> None:
+        """Return from the auxiliary Retrain workspace to Training."""
+        if self.stack is None or self.training_page is None:
+            return
+
+        try:
+            self.training_page.refresh_context()
+        except Exception as exc:
+            print(f"[RETRAIN] Training refresh warning: {exc}")
+
+        self.stack.setCurrentWidget(self.training_page)
+        self._refresh_workflow_header()
+
+    def _on_retrain_saved(self, role: str, payload: dict) -> None:
+        """Track retrain output separately without auto-promoting the model."""
+        data = dict(payload or {})
+        if not self._payload_matches_current_sku(data):
+            return
+
+        retrain_assets = dict(self.recipe_doc.get("retrain_assets") or {})
+        retrain_assets[str(role)] = data
+        self.recipe_doc["retrain_assets"] = retrain_assets
+
+        if self.status_lbl is not None:
+            self.status_lbl.setText(
+                f"{data.get('display_name') or role} retrained model saved: "
+                f"{data.get('model_path', '')}"
+            )
 
     def _on_production_validation_changed(self, report: dict):
         if _safe_name((report or {}).get("sku")) != _safe_name(self._get_sku_name()):
@@ -2485,6 +2651,36 @@ class NewSKUPage(QWidget):
             )
         self.latest_offset_assets = assets
         self.recipe_doc["offset_assets"] = dict(assets)
+        return assets
+
+    def _on_px_mm_calibration_saved(self, role: str, payload: dict):
+        if not self._payload_matches_current_sku(payload):
+            return
+        self.latest_px_mm_calibration_assets[str(role)] = dict(payload or {})
+        self.recipe_doc["px_mm_calibration_assets"] = dict(
+            self.latest_px_mm_calibration_assets
+        )
+        self._refresh_workflow_header()
+
+        if self.status_lbl is not None:
+            display_name = payload.get("display_name", role)
+            output_path = payload.get("calibration_json_path", "")
+            self.status_lbl.setText(
+                f"{display_name} PX/MM calibration saved: {output_path}"
+            )
+
+    def _collect_px_mm_calibration_assets(self) -> Dict[str, Dict[str, Any]]:
+        assets = self._filter_assets_for_current_sku(
+            self.latest_px_mm_calibration_assets
+        )
+        if self.px_mm_calibration_page is not None:
+            assets.update(
+                self._filter_assets_for_current_sku(
+                    self.px_mm_calibration_page.get_calibration_assets()
+                )
+            )
+        self.latest_px_mm_calibration_assets = assets
+        self.recipe_doc["px_mm_calibration_assets"] = dict(assets)
         return assets
 
     def _on_training_saved(self, role: str, payload: dict):
@@ -2710,6 +2906,9 @@ class NewSKUPage(QWidget):
         self.latest_offset_assets = self._filter_assets_for_current_sku(
             dict(recipe.get("offset_assets") or {})
         )
+        self.latest_px_mm_calibration_assets = self._filter_assets_for_current_sku(
+            dict(recipe.get("px_mm_calibration_assets") or {})
+        )
         self.latest_training_assets = self._filter_assets_for_current_sku(
             dict(recipe.get("training_assets") or {})
         )
@@ -2725,6 +2924,9 @@ class NewSKUPage(QWidget):
 
         self.recipe_doc["template_assets"] = dict(self.latest_template_assets)
         self.recipe_doc["offset_assets"] = dict(self.latest_offset_assets)
+        self.recipe_doc["px_mm_calibration_assets"] = dict(
+            self.latest_px_mm_calibration_assets
+        )
         self.recipe_doc["training_assets"] = dict(self.latest_training_assets)
         self.recipe_doc["threshold_assets"] = dict(self.latest_threshold_assets)
 
@@ -2751,9 +2953,12 @@ class NewSKUPage(QWidget):
             self.template_extractor_page,
             self.r_recipe_page,
             self.offset_page,
+            self.px_mm_calibration_page,
             self.training_page,
+            self.retrain_page,
             self.feature_threshold_page,
-            self.production_validation_page,
+            self.roi_measurement_page,
+                self.production_validation_page,
         ):
             refresh = getattr(page, "refresh_context", None) if page is not None else None
             if callable(refresh):
@@ -5826,6 +6031,7 @@ class NewSKUPage(QWidget):
         recipe_doc["plc_recipe_number"] = recipe_number
         recipe_doc["offset_assets"] = self._collect_offset_assets()
         recipe_doc["cropping_assets"] = self._collect_cropping_assets()
+        recipe_doc["px_mm_calibration_assets"] = self._collect_px_mm_calibration_assets()
         recipe_doc["training_assets"] = self._collect_training_assets()
         recipe_doc["template_assets"] = self._collect_template_assets()
         recipe_doc["threshold_assets"] = self._collect_threshold_assets()

@@ -23,6 +23,10 @@ from src.COMMON.inspection_failure_policy import (
     evaluate_inspection_result,
     format_inspection_hold,
 )
+from src.COMMON.capture_image_io import (
+    TIFF_DEFLATE_EXTENSION,
+    write_capture_image,
+)
 from src.COMMON.storage_safety import (
     assert_storage_admission_ready,
     format_storage_admission,
@@ -1719,9 +1723,10 @@ class ContinuousCycleWorker(QObject):
         """
         Save captured numpy arrays to the cycle directory.
 
-        The image format, PNG compression, folder layout and AI hand-off remain
-        unchanged. Only independent image writes are parallelized, with a hard
-        maximum of two workers to avoid excessive RAM, CPU and disk pressure.
+        Full-resolution camera captures are stored as lossless TIFF+DEFLATE.
+        Pixel values are preserved exactly for uint8/uint16 input. Independent
+        image writes remain parallelized with a hard maximum of two workers to
+        avoid excessive RAM, CPU and disk pressure.
 
         Supports both old serial-keyed results::
 
@@ -1733,15 +1738,10 @@ class ContinuousCycleWorker(QObject):
         """
         import cv2
 
-        # Same lossless PNG compression used by the Capture tab.
-        live_png_compression = max(
-            0,
-            min(9, int(os.getenv("APOLLO_PNG_COMPRESSION", "0"))),
-        )
-        live_png_params = [
-            cv2.IMWRITE_PNG_COMPRESSION,
-            live_png_compression,
-        ]
+        # AP- TIFF capture contract: actual inspection images always use
+        # TIFF with DEFLATE compression in both local-compatible and deployed
+        # code paths.  The UI Capture page uses the same writer.
+        live_image_extension = TIFF_DEFLATE_EXTENSION
 
         # Production-safe limit requested for the large 4096 x 90000 images.
         # Set APOLLO_IMAGE_SAVE_WORKERS=1 to immediately restore sequential save.
@@ -1780,7 +1780,7 @@ class ContinuousCycleWorker(QObject):
 
             side_dir = os.path.join(cycle_dir, side_name)
             os.makedirs(side_dir, exist_ok=True)
-            img_path = os.path.join(side_dir, f"{side_name}.png")
+            img_path = os.path.join(side_dir, f"{side_name}{live_image_extension}")
             save_jobs.append((side_name, img_array, img_path))
 
         if not save_jobs:
@@ -1788,39 +1788,37 @@ class ContinuousCycleWorker(QObject):
 
         actual_workers = min(save_workers, len(save_jobs))
         self.status_update.emit(
-            f"   Parallel image save: {actual_workers} worker(s), "
-            f"PNG compression={live_png_compression}"
+            f"   Parallel image save: {actual_workers} worker(s), TIFF+DEFLATE (lossless)"
         )
         self._timing_log(
             f"IMAGE_SAVE_START | images={len(save_jobs)} | workers={actual_workers} | "
-            f"png_compression={live_png_compression}"
+            "format=tiff_deflate"
         )
 
         def save_one(job):
             side_name, img_array, img_path = job
             side_save_t0 = time.perf_counter()
 
-            if img_array.dtype == np.uint16:
-                image_to_save = img_array
-            elif img_array.dtype == np.uint8:
-                if len(img_array.shape) == 2:
-                    image_to_save = img_array
-                elif len(img_array.shape) == 3 and img_array.shape[2] == 1:
-                    image_to_save = img_array[:, :, 0]
-                else:
-                    image_to_save = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
-            else:
-                img_8bit = img_array.astype(np.uint8)
-                if len(img_8bit.shape) == 2:
-                    image_to_save = img_8bit
-                elif len(img_8bit.shape) == 3 and img_8bit.shape[2] == 1:
-                    image_to_save = img_8bit[:, :, 0]
-                else:
-                    image_to_save = cv2.cvtColor(img_8bit, cv2.COLOR_RGB2GRAY)
+            if img_array.dtype not in (np.uint8, np.uint16):
+                raise ValueError(
+                    f"Unsupported capture dtype for lossless save: {img_array.dtype}"
+                )
 
-            write_ok = cv2.imwrite(img_path, image_to_save, live_png_params)
-            if not write_ok or not os.path.isfile(img_path):
-                raise IOError(f"cv2.imwrite failed for {side_name}: {img_path}")
+            if len(img_array.shape) == 3 and img_array.shape[2] == 1:
+                image_to_save = img_array[:, :, 0]
+            elif len(img_array.shape) == 3 and img_array.shape[2] in (3, 4):
+                # Camera capture is expected to be Mono8/Mono16.  Keep legacy
+                # preview compatibility for an unexpected uint8 RGB/RGBA frame.
+                if img_array.dtype != np.uint8:
+                    raise ValueError(
+                        "Unexpected multi-channel uint16 capture; refusing a lossy conversion"
+                    )
+                code = cv2.COLOR_RGBA2GRAY if img_array.shape[2] == 4 else cv2.COLOR_RGB2GRAY
+                image_to_save = cv2.cvtColor(img_array, code)
+            else:
+                image_to_save = img_array
+
+            write_capture_image(img_path, image_to_save)
 
             file_size_bytes = os.path.getsize(img_path)
             return {
@@ -1853,7 +1851,7 @@ class ContinuousCycleWorker(QObject):
                         self.status_update.emit(
                             f"    {side_name} saved "
                             f"(shape={result['shape']}, dtype={result['dtype']}, "
-                            f"png_compression={live_png_compression}, "
+                            f"format=TIFF+DEFLATE, "
                             f"size={file_size_kb:.1f}KB, "
                             f"time={result['duration_sec']:.2f}s)"
                         )

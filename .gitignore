@@ -94,3 +94,10 @@ media/img/login_ai.gif
 env/
 venv/
 .venv/
+
+
+
+media/LabOutput
+media/LabCapture
+
+img

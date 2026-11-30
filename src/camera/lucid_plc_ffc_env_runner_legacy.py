@@ -224,9 +224,13 @@ def main() -> int:
         "APOLLO_SAVE_AS_8BIT",
         getattr(cap, "SAVE_AS_8BIT", True),
     )
+    cap.PRESERVE_SOURCE_BIT_DEPTH = env_bool(
+        "APOLLO_PRESERVE_SOURCE_BIT_DEPTH",
+        getattr(cap, "PRESERVE_SOURCE_BIT_DEPTH", True),
+    )
     cap.SAVE_IMAGE_FORMAT = env_str(
         "APOLLO_SAVE_IMAGE_FORMAT",
-        getattr(cap, "SAVE_IMAGE_FORMAT", "png"),
+        getattr(cap, "SAVE_IMAGE_FORMAT", "tiff_deflate"),
     ).lower()
     cap.PACKET_SIZE = env_int("APOLLO_PACKET_SIZE", getattr(cap, "PACKET_SIZE", 9000))
     cap.PACKET_DELAY = env_int("APOLLO_PACKET_DELAY", getattr(cap, "PACKET_DELAY", 1000))
@@ -297,7 +301,8 @@ def main() -> int:
     )
     print(
         f"[UI_RUNNER] OUTPUT dir={cap.SAVE_DIR} raw={cap.SAVE_RAW_IMAGES} "
-        f"ffc={cap.SAVE_CORRECTED_IMAGES} bit8={cap.SAVE_AS_8BIT}",
+        f"ffc={cap.SAVE_CORRECTED_IMAGES} format={cap.SAVE_IMAGE_FORMAT} "
+        f"preserve_source_bit_depth={cap.PRESERVE_SOURCE_BIT_DEPTH} bit8={cap.SAVE_AS_8BIT}",
         flush=True,
     )
     print("=" * 80, flush=True)

@@ -1,0 +1,4767 @@
+"""
+r_locator_fast.py
+-----------------
+R-mark / ROI pair detection engine.
+
+This module now contains the detection logic from ``sidewall1_new_2.py``
+(phase-independent ROI1 search + one-revolution ROI2 jump + template-identity
+validation) in place of the previous "narrow band + R1 near taught Y" locator.
+
+What was taken from sidewall1_new_2.py (sliced verbatim, not re-written):
+  * tyre boundary detection                 detect_tyre_boundary
+  * recipe normalisation                    normalize_recipe  (was load_recipe)
+  * template cache (scales, CLAHE, gradient)
+  * coarse-to-fine + full-resolution matching
+  * template identity verification          raw / CLAHE / gradient
+  * FAST phase prefilter (parallel scales)  detect_phase_fast_prefilter_pair
+  * ROBUST phase search                     detect_phase_independent_pair
+  * anchored safety fallback                _fast_detect_roi1_recipe_only,
+                                            detect_r1, detect_r2
+  * pair validation / geometry              validate_pair, _geometry_status
+
+What was NOT taken (it belongs to the batch/crop/IO front-end, not detection):
+  PNG fast reader/writer, async PNG saver, prefetch pipeline, resize-after-crop,
+  main(), and the print() silencer.
+
+Public entry points added on top of the sliced code:
+  load_recipe(path_or_dict)       -> normalised recipe dict
+  get_runtime(recipe)             -> (template, template_cache)   [cached]
+  detect_pair(raw_u8, recipe, template_cache) -> result dict
+  save_debug_overlay(raw_u8, result, recipe, path)
+
+INPUT CONTRACT
+  detect_pair() expects an 8-bit single-channel image. sidewall1_new_2.py read
+  8-bit PNGs directly. This pipeline has 16-bit sources, so the caller must
+  percentile-stretch first (detect_and_crop_utils.stretch_gray) -- the adapter
+  detect_and_crop_fast.py does this, and the template must be cut from the SAME
+  stretched domain (teach_fast_recipe.py does this).
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# Constants that live in sections of sidewall1_new_2.py that are not sliced in.
+FORCE_SIDEWALL1_LEFT = True
+VERBOSE_CANDIDATES = False
+DEBUG_MAX_WIDTH = 1400
+DEBUG_JPEG_QUALITY = 90
+MARK_EXACT_R_REGION = True
+R_REGION_SHADE_ALPHA = 0.10
+
+
+
+# ============================================================
+# SLICED FROM sidewall1_new_2.py : SECTIONS 3-5 (settings)
+# ============================================================
+# ============================================================
+# 3. SEARCH SETTINGS
+# ============================================================
+USE_RECIPE_BAND = True
+EXTRA_X_MARGIN = 250
+
+# Primary search is still reasonably tolerant, but large-window matching is
+# coarse-to-fine so this does not cost as much as the old implementation.
+R1_PRIMARY_Y_MARGIN = 2500
+R2_PRIMARY_Y_MARGIN = 900
+R2_X_PAD = 100
+
+# Fallback R2 geometry.
+R2_FALLBACK_MIN_GAP_RATIO = 0.50
+R2_FALLBACK_MAX_GAP_RATIO = 1.50
+
+# Pair validation.
+MAX_PAIR_X_DISTANCE = 250
+REV_DISTANCE_TOLERANCE_RATIO = 0.05
+REV_DISTANCE_TOLERANCE_MIN = 1000
+
+# Used only if the recipe does not provide score_threshold.
+FINAL_MIN_SCORE = 0.40
+
+
+# ============================================================
+# 4. SPEED SETTINGS
+# ============================================================
+# Large-window matching is performed at 40% in X and Y and then refined at
+# full resolution locally. Detection order/thresholds remain unchanged.
+FAST_SEARCH_SCALE = 0.35
+
+# Full-resolution refinement window around the mapped coarse candidate.
+REFINE_X_PAD = 90
+REFINE_Y_PAD = 160
+
+# Scale 1.0 first. Only try fallback scales when the primary candidate is not
+# confidently accepted.
+PRIMARY_TEMPLATE_SCALE = 1.00
+FALLBACK_TEMPLATE_SCALES = (0.95, 1.05, 0.90, 1.10)
+TEMPLATE_SCALES = (PRIMARY_TEMPLATE_SCALE,) + FALLBACK_TEMPLATE_SCALES
+
+# If exact scale produces a score this high, do not test other scales.
+PRIMARY_SCORE_STOP = 0.55
+
+# For a low exact-scale result, test nearby scales only. If these are also weak
+# the normal ROI1/ROI2 fallback geometry is then used.
+TRY_FALLBACK_SCALES = True
+
+# Faster tyre boundary estimate; raw image is not resized.
+BOUNDARY_ROW_STEP = 250
+BOUNDARY_SMOOTH = 51
+BOUNDARY_THRESHOLD_FRACTION = 0.18
+
+# ----------------------------------------------------------------
+# ULTRA-FAST GEOMETRY-FIRST MODE
+# ----------------------------------------------------------------
+# Production flow:
+#   1) Find ROI1 only in its taught recipe location using the primary scale.
+#   2) Jump directly to ROI1_Y + one_rev_height.
+#   3) Search ROI2 only in a very small local full-resolution window.
+#   4) If ROI1/ROI2 geometry is valid -> crop immediately.
+#   5) Use the old multi-scale/full-side search only if the fast path fails.
+#
+# This is the main cycle-time reduction.
+FAST_GEOMETRY_FIRST = True
+
+# A low appearance score can still be useful for geometry-based cropping.
+# Your pipeline already allows crop-on-geometry-pass, so do not waste time
+# searching five template scales just because the first score is below 0.40.
+FAST_MIN_CANDIDATE_SCORE = 0.18
+
+# ----------------------------------------------------------------
+# TEMPLATE IDENTITY VERIFICATION
+# ----------------------------------------------------------------
+# Geometry alone is not enough: a different repeated tyre feature can also
+# occur one revolution apart.  Before allowing a low-score geometry candidate
+# to define the crop, verify that the detected patch still looks like the
+# CURRENT taught ROI template.
+REQUIRE_TEMPLATE_IDENTITY = True
+
+# Default identity threshold is also derived from recipe score_threshold below.
+# This absolute floor prevents very weak/random matches from being accepted.
+IDENTITY_ABSOLUTE_MIN = 0.28
+
+# With a normal recipe threshold of 0.40 this gives an identity requirement
+# around 0.32, while CLAHE/gradient verification can rescue genuine brightness
+# changes that score lower in raw grayscale.
+IDENTITY_THRESHOLD_RELAX = 0.08
+
+# Contrast-normalized verification is useful for bright/dark augmented images.
+IDENTITY_CLAHE_CLIP = 2.0
+IDENTITY_CLAHE_GRID = 8
+
+# Combine structure and contrast-normalized appearance.
+IDENTITY_CLAHE_WEIGHT = 0.75
+IDENTITY_GRADIENT_WEIGHT = 0.25
+
+# ROI1 fast anchor search. The old 2500px window is retained as fallback.
+FAST_R1_Y_MARGIN = 650
+
+# ROI2 "jump" search around:
+#       detected_ROI1_Y + recipe["one_rev_height"]
+# This is much smaller than the old +/-900px primary search.
+FAST_R2_JUMP_Y_MARGIN = 160
+FAST_R2_JUMP_X_PAD = 50
+
+# If the fast candidate is too weak/missing, keep the existing slower logic
+# as a safety fallback.
+ENABLE_SLOW_FALLBACK = True
+
+# ----------------------------------------------------------------
+# SUB-5-SECOND PRODUCTION FAST PATH
+# ----------------------------------------------------------------
+# Normal case does NOT calculate tyre boundaries first.
+# The recipe ROI itself defines the primary X/Y search.
+FAST_SKIP_BOUNDARY_UNTIL_FALLBACK = True
+
+# Smaller X expansion around the taught ROI for the normal fast path.
+# The old EXTRA_X_MARGIN=250 remains available in the safety fallback.
+FAST_R1_X_MARGIN = 110
+
+# Do not wait for a very large PNG to finish writing before starting the next
+# image. One background writer overlaps disk/PNG I/O with the next detection.
+# Final program exit still waits for every PNG to finish and checks success.
+ASYNC_PNG_SAVE = True
+ASYNC_SAVE_MAX_PENDING = 2
+
+# ------------------------------------------------------------
+# PERFORMANCE-ONLY I/O PIPELINING
+# ------------------------------------------------------------
+# Decode the NEXT raw image in a background thread while the current
+# image is being detected/cropped. This does NOT change detection or crop logic.
+PREFETCH_NEXT_IMAGE = True
+# Two parallel PNG decoders are the main throughput optimization.
+# With ~3 sec PNG decode per image, 2 workers can theoretically bring
+# steady-state input throughput close to ~1.5 sec/image on a CPU/SSD
+# that can sustain two decodes concurrently.
+PREFETCH_WORKERS = 2
+
+# Keep two future raw images decoding ahead of the detector.
+# This affects only I/O scheduling; pixel data and detection are unchanged.
+PREFETCH_AHEAD = 2
+
+# Keep verbose candidate logging off in production.
+PERFORMANCE_QUIET_MODE = True
+
+# ----------------------------------------------------------------
+# PHASE-INDEPENDENT ROI1 SEARCH
+# ----------------------------------------------------------------
+# The tyre can start at ANY rotational position in every capture.
+# Therefore ROI1 Y is NOT treated as an absolute runtime position.
+#
+# Runtime flow:
+#   1) use the taught ROI X band
+#   2) search vertically through all valid ROI1 phases
+#   3) keep several distinct template candidates
+#   4) for each candidate, jump exactly one revolution to ROI2
+#   5) verify ROI identity + pair geometry
+#   6) use the best valid pair for the unchanged create_crop()
+PHASE_INDEPENDENT_ROI1 = True
+
+# Number of distinct ROI1 candidates tested from the full-height match map.
+# This protects against a different tyre feature having the single highest
+# correlation while the correct taught ROI is the 2nd/3rd/etc. candidate.
+PHASE_TOP_K_CANDIDATES = 24
+
+# Pull more raw peaks before non-maximum suppression.
+PHASE_RAW_PEAK_POOL = 320
+
+# Candidate suppression distance. Nearby match-map peaks around the same
+# physical ROI are treated as one candidate.
+PHASE_NMS_Y_MIN = 180
+PHASE_NMS_X_MIN = 30
+
+# Use the recipe X position, but allow enough horizontal tolerance for normal
+# tyre/camera lateral movement. Can be overridden per recipe with
+# "phase_search_x_margin".
+PHASE_SEARCH_X_MARGIN = 250
+
+# Try scale 1.0 first. Other existing template scales are tested only if no
+# valid ROI1/ROI2 pair is obtained at the primary scale.
+PHASE_TRY_FALLBACK_SCALES = True
+
+# A pair must either pass normal recipe scores or pass the existing robust
+# template-identity verification. Geometry alone is not enough.
+PHASE_REQUIRE_TEMPLATE_IDENTITY = True
+
+# ----------------------------------------------------------------
+# BRIGHTNESS / CONTRAST ROBUST PHASE RANKING
+# ----------------------------------------------------------------
+# Candidate generation must itself be brightness robust. Previously only the
+# final identity check used CLAHE/gradient, so the correct ROI could be absent
+# from the top candidate list on bright/dark images.
+PHASE_ROBUST_CANDIDATE_RANKING = True
+
+# Combined coarse/full-resolution ranking weights.
+# Raw CCOEFF_NORMED already handles linear brightness changes reasonably well;
+# CLAHE handles nonlinear contrast differences; gradient emphasizes the taught
+# ROI structure even when intensity changes.
+PHASE_RANK_RAW_WEIGHT = 0.45
+PHASE_RANK_CLAHE_WEIGHT = 0.25
+PHASE_RANK_GRADIENT_WEIGHT = 0.30
+
+# Local ROI2 search also keeps several peaks instead of trusting one maximum.
+PHASE_ROI2_TOP_K = 8
+PHASE_ROI2_PEAK_POOL = 100
+
+# When the first complete taught ROI is near the bottom of an image, the next
+# occurrence may lie outside the capture. Search one revolution backward too.
+PHASE_ALLOW_BACKWARD_PAIR = True
+
+# Small geometric preference toward the exact one-revolution prediction.
+# This is only a ranking term; geometry validation remains unchanged.
+PHASE_POSITION_PENALTY = 0.00005
+
+# ----------------------------------------------------------------
+# FAST PHASE PREFILTER - SECOND-CODE SPEED, FIRST-CODE VALIDATION
+# ----------------------------------------------------------------
+# Normal images first use the lightweight raw-template phase search from the
+# faster code.  A candidate is accepted ONLY after the same geometry +
+# template-identity checks used by this robust first code.
+#
+# If this fast pass cannot prove the pair, the complete robust
+# raw+CLAHE+gradient phase search below runs unchanged.
+FAST_PHASE_PREFILTER = True
+FAST_PHASE_PREFILTER_TOP_K = 12
+FAST_PHASE_PREFILTER_RAW_POOL = 120
+
+# Exact-scale first. Nearby scales are tried only when exact scale cannot prove
+# a valid pair, matching the fast code's normal execution strategy.
+FAST_PHASE_PREFILTER_TRY_SCALES = True
+
+# Stop immediately only when BOTH occurrences clear the recipe threshold AND
+# template identity. This avoids spending time ranking more candidates after a
+# fully proven pair has already been found.
+FAST_PHASE_STRONG_EARLY_STOP = True
+
+# ------------------------------------------------------------
+# PERFORMANCE-ONLY PARALLEL SCALE SEARCH
+# ------------------------------------------------------------
+# Scales are tried in the order 1.00, 0.95, 1.05, 0.90, 1.10. Tyres whose R
+# needs scale 1.05 previously paid for 3 searches one after another (~1 s).
+# This starts the first PARALLEL_SCALE_COUNT searches together on separate
+# CPU cores. Decision order and stop rules are unchanged, so the selected
+# ROI1/ROI2 pair and the crop are identical. Set False to disable.
+PARALLEL_SCALE_SEARCH = True
+PARALLEL_SCALE_COUNT = 3
+
+_SCALE_EXECUTOR = None
+
+
+def _get_scale_executor():
+    global _SCALE_EXECUTOR
+    if _SCALE_EXECUTOR is None:
+        _SCALE_EXECUTOR = ThreadPoolExecutor(
+            max_workers=max(1, 2 * int(PARALLEL_SCALE_COUNT)),
+            thread_name_prefix="scale_search",
+        )
+    return _SCALE_EXECUTOR
+
+
+# ============================================================
+# 5. OPTIONAL EDGE VERIFICATION
+# ============================================================
+# Keep OFF for lowest cycle time. Main detection is grayscale template matching.
+USE_FINAL_EDGE_CHECK = False
+FINAL_EDGE_MIN = 0.03
+FINAL_EDGE_WEIGHT = 0.15
+FINAL_GRAY_WEIGHT = 0.85
+BLUR_SIZE = 3
+CANNY_LOW = 25
+CANNY_HIGH = 150
+
+
+
+
+# ============================================================
+# SLICED FROM sidewall1_new_2.py : SECTION 8 helpers
+# ============================================================
+
+def resize_image(image: np.ndarray, scale: float) -> np.ndarray:
+    if abs(scale - 1.0) < 1e-9:
+        return image
+    h, w = image.shape[:2]
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    return cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+
+def preprocess_gray(image: np.ndarray) -> np.ndarray:
+    if BLUR_SIZE < 3:
+        return image
+    k = BLUR_SIZE if BLUR_SIZE % 2 else BLUR_SIZE + 1
+    return cv2.GaussianBlur(image, (k, k), 0)
+
+
+def make_edges(image: np.ndarray) -> np.ndarray:
+    return cv2.Canny(preprocess_gray(image), CANNY_LOW, CANNY_HIGH)
+
+
+def normalize_match_score(method: int, min_val: float, max_val: float):
+    if method == cv2.TM_SQDIFF:
+        # TM_SQDIFF itself is not normalized, so convert its raw value only for
+        # compatibility with old recipes. In practice your recipe uses method 5.
+        return 1.0 - float(min_val), True
+    if method == cv2.TM_SQDIFF_NORMED:
+        return 1.0 - float(min_val), True
+    return float(max_val), False
+
+
+def candidate_summary(candidate):
+    if candidate is None:
+        return "None"
+    return (
+        f"score={candidate['score']:.4f} "
+        f"X={candidate['x']} Y={candidate['y']} "
+        f"scale={candidate['template_scale']:.2f}"
+    )
+
+
+# ============================================================
+# 9. FAST TYRE BOUNDARY / MID DETECTION - SIDEWALL1
+# ============================================================
+def _odd_kernel(value: int, maximum: int) -> int:
+    """Return a safe odd 1-D kernel size."""
+    value = max(1, int(value))
+    maximum = max(1, int(maximum))
+    if maximum % 2 == 0:
+        maximum -= 1
+    value = min(value, maximum)
+    if value % 2 == 0:
+        value -= 1
+    return max(1, value)
+
+
+def _binary_segments(mask: np.ndarray):
+    """Return inclusive [start, end] runs from a 1-D binary mask."""
+    # Use a signed integer dtype before np.diff so falling edges become -1
+    # instead of uint8 underflow (255).
+    m = (np.asarray(mask).ravel() > 0).astype(np.int16)
+    if m.size == 0:
+        return []
+    d = np.diff(np.r_[0, m, 0])
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1) - 1
+    return [(int(a), int(b)) for a, b in zip(starts, ends)]
+
+
+def _close_1d(mask: np.ndarray, gap: int) -> np.ndarray:
+    """Bridge small horizontal gaps in a 1-D tyre mask."""
+    w = int(mask.size)
+    if w <= 2:
+        return mask
+    k = _odd_kernel(gap, w)
+    if k < 3:
+        return mask
+    kernel = np.ones((1, k), dtype=np.uint8)
+    closed = cv2.morphologyEx(
+        mask.astype(np.uint8).reshape(1, -1),
+        cv2.MORPH_CLOSE,
+        kernel,
+    )
+    return closed.ravel()
+
+
+def detect_tyre_boundary(img: np.ndarray, recipe: dict | None = None) -> dict:
+    """
+    Detect BOTH outer tyre edges and the split between left/right sidewall.
+
+    SIDEWALL2 requirement:
+      tyre LEFT EDGE -------- tyre MID -------- tyre RIGHT EDGE
+                                           ^^^^^^^^^^^^^^^^^^^
+                                           search R only here
+
+    The recipe already contains boundary parameters. The original sidewall1
+    runtime did not use most of them, so this version uses them here.
+
+    The detector combines:
+      1) persistent horizontal-gradient energy, and
+      2) vertical texture variation.
+
+    Outside the tyre is normally flatter; the tyre sidewall is textured.
+    After thresholding, small gaps are bridged and the widest plausible tyre
+    segment becomes [left_edge, right_edge].
+
+    If boundary evidence is weak, it safely falls back to the full image. The
+    R search is STILL restricted to the right half for sidewall2.
+    """
+    h, w = img.shape[:2]
+    recipe = recipe or {}
+
+    row_step = max(1, int(recipe.get("boundary_row_step", BOUNDARY_ROW_STEP)))
+    smooth = int(recipe.get("boundary_smooth", BOUNDARY_SMOOTH))
+    threshold_fraction = float(
+        recipe.get(
+            "boundary_edge_thr",
+            recipe.get("first_half_thr", BOUNDARY_THRESHOLD_FRACTION),
+        )
+    )
+    close_gap = int(recipe.get("boundary_mask_close_gap", 41))
+    bridge_gap = int(recipe.get("boundary_bridge_gap", 301))
+    edge_pad = max(0, int(recipe.get("boundary_edge_pad", 10)))
+    min_segment_width = max(3, int(recipe.get("boundary_min_segment_width", 25)))
+    min_width_ratio = float(recipe.get("boundary_min_width_ratio", 0.35))
+    min_width_ratio = min(max(min_width_ratio, 0.05), 1.0)
+
+    sub = img[::row_step, :]
+    if sub.shape[0] < 2 or w < 8:
+        left_edge, right_edge = 0, w - 1
+        mid = w // 2
+        return {
+            "left_edge": left_edge,
+            "right_edge": right_edge,
+            "mid": mid,
+            "source": "fallback_full_image",
+        }
+
+    # Persistent left/right edge response over many rows.
+    gx = cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3)
+    grad_profile = np.mean(np.abs(gx), axis=0)
+
+    # Sidewall texture variation. This helps distinguish tyre body from flatter
+    # background even when the outer edge itself is not extremely bright.
+    texture_profile = np.std(sub.astype(np.float32), axis=0)
+
+    def robust_normalize(profile: np.ndarray) -> np.ndarray:
+        p = np.asarray(profile, dtype=np.float32)
+        lo = float(np.percentile(p, 5))
+        hi = float(np.percentile(p, 95))
+        if hi - lo <= 1e-6:
+            lo = float(p.min())
+            hi = float(p.max())
+        if hi - lo <= 1e-6:
+            return np.zeros_like(p, dtype=np.float32)
+        return np.clip((p - lo) / (hi - lo), 0.0, 1.0)
+
+    grad_n = robust_normalize(grad_profile)
+    texture_n = robust_normalize(texture_profile)
+
+    # Outer edges dominate grad_n while embossed sidewall detail keeps
+    # texture_n active inside the tyre. Using both makes the detected tyre
+    # segment more stable than taking first/last strong gradient column.
+    profile = 0.60 * grad_n + 0.40 * texture_n
+
+    if smooth >= 3:
+        ks = _odd_kernel(smooth, w)
+        if ks >= 3:
+            profile = cv2.GaussianBlur(
+                profile.reshape(1, -1), (ks, 1), 0
+            ).ravel()
+
+    if float(profile.max() - profile.min()) <= 1e-6:
+        left_edge, right_edge = 0, w - 1
+        source = "fallback_flat_profile"
+    else:
+        pmin = float(profile.min())
+        pmax = float(profile.max())
+        normalized = (profile - pmin) / max(pmax - pmin, 1e-6)
+
+        mask = (normalized >= threshold_fraction).astype(np.uint8)
+        mask = _close_1d(mask, close_gap)
+
+        # Remove tiny isolated islands before the larger bridge.
+        cleaned = np.zeros_like(mask)
+        for seg_start, seg_end in _binary_segments(mask):
+            if seg_end - seg_start + 1 >= min_segment_width:
+                cleaned[seg_start:seg_end + 1] = 1
+        if np.any(cleaned):
+            mask = cleaned
+
+        mask = _close_1d(mask, bridge_gap)
+        segments = _binary_segments(mask)
+
+        min_tyre_width = max(min_segment_width, int(round(w * min_width_ratio)))
+        plausible = [
+            (seg_start, seg_end)
+            for seg_start, seg_end in segments
+            if seg_end - seg_start + 1 >= min_tyre_width
+        ]
+
+        if not plausible and segments:
+            # If the strict width test fails, keep the widest segment rather
+            # than throwing away valid edge evidence.
+            plausible = segments
+
+        if plausible:
+            left_edge, right_edge = max(
+                plausible,
+                key=lambda ab: ab[1] - ab[0] + 1,
+            )
+            left_edge = max(0, left_edge - edge_pad)
+            right_edge = min(w - 1, right_edge + edge_pad)
+            source = "detected_both_edges"
+        else:
+            left_edge, right_edge = 0, w - 1
+            source = "fallback_no_segment"
+
+    # Recipe offsets, if present.
+    left_edge = max(
+        0,
+        int(left_edge) - max(0, int(recipe.get("left_edge_outset_px", 0))),
+    )
+    right_edge = min(
+        w - 1,
+        int(right_edge) - max(0, int(recipe.get("right_edge_inset_px", 0))),
+    )
+
+    if right_edge <= left_edge:
+        left_edge, right_edge = 0, w - 1
+        source = "fallback_invalid_edges"
+
+    # Your sidewall2 recipe has use_image_mid_split=true. Respect it when set;
+    # otherwise use the midpoint of the detected tyre edges.
+    if bool(recipe.get("use_image_mid_split", False)):
+        mid = w // 2
+        mid_source = "image_mid"
+    else:
+        mid = (left_edge + right_edge) // 2
+        mid_source = "tyre_mid"
+
+    # Keep split inside the tyre.
+    if right_edge - left_edge >= 4:
+        mid = max(left_edge + 1, min(int(mid), right_edge - 1))
+    else:
+        mid = (left_edge + right_edge) // 2
+
+    return {
+        "left_edge": int(left_edge),
+        "right_edge": int(right_edge),
+        "mid": int(mid),
+        "source": source,
+        "mid_source": mid_source,
+    }
+
+
+# ============================================================
+# 10. RECIPE LOADING
+# ============================================================
+def _parse_roi_box(value):
+    """Return [x1, y1, x2, y2] or None."""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+
+    try:
+        box = [int(round(float(v))) for v in value]
+    except (TypeError, ValueError):
+        return None
+
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+
+    return box
+
+
+def _first_not_none(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def normalize_recipe(recipe: dict) -> dict:
+    """
+    Load a recipe for ANY taught Sidewall1 ROI.
+
+    Supported ROI examples:
+        R
+        R17
+        APOLLO
+        tyre size text
+        logo
+        number
+        symbol
+        any other repeatable LEFT-side feature
+
+    Preferred generic recipe fields:
+        roi_name
+        roi1_box
+        roi2_box
+        roi1_top_y
+        roi2_top_y
+        one_rev_height
+        score_threshold
+        method
+        roi_side
+        template_path
+
+    Backward-compatible fields are also accepted:
+        r1_box / r2_box
+        r1_top_y / r2_top_y
+        r_anchor
+        band_cols
+        expected_center
+    """
+    if not isinstance(recipe, dict):
+        raise ValueError("Recipe must be a JSON object / dict.")
+    recipe = dict(recipe)   # never mutate the caller's dict
+
+    roi_anchor = recipe.get("roi_anchor", {})
+    marker_anchor = recipe.get("marker_anchor", {})
+    r_anchor = recipe.get("r_anchor", {})
+
+    if not isinstance(roi_anchor, dict):
+        roi_anchor = {}
+    if not isinstance(marker_anchor, dict):
+        marker_anchor = {}
+    if not isinstance(r_anchor, dict):
+        r_anchor = {}
+
+    # ------------------------------------------------------------------
+    # ROI BOXES
+    # ------------------------------------------------------------------
+    roi1_box = _first_not_none(
+        _parse_roi_box(recipe.get("roi1_box")),
+        _parse_roi_box(recipe.get("marker1_box")),
+        _parse_roi_box(recipe.get("anchor1_box")),
+        _parse_roi_box(recipe.get("roi_box")),
+        _parse_roi_box(recipe.get("template_box")),
+        _parse_roi_box(recipe.get("r1_box")),
+        _parse_roi_box(roi_anchor.get("ROI1_box")),
+        _parse_roi_box(marker_anchor.get("marker1_box")),
+        _parse_roi_box(r_anchor.get("R1_box")),
+    )
+
+    roi2_box = _first_not_none(
+        _parse_roi_box(recipe.get("roi2_box")),
+        _parse_roi_box(recipe.get("marker2_box")),
+        _parse_roi_box(recipe.get("anchor2_box")),
+        _parse_roi_box(recipe.get("r2_box")),
+        _parse_roi_box(roi_anchor.get("ROI2_box")),
+        _parse_roi_box(marker_anchor.get("marker2_box")),
+        _parse_roi_box(r_anchor.get("R2_box")),
+    )
+
+    # ------------------------------------------------------------------
+    # ROI1 / ROI2 TAUGHT Y
+    # ------------------------------------------------------------------
+    roi1_top_y = _first_not_none(
+        recipe.get("roi1_top_y"),
+        recipe.get("marker1_top_y"),
+        recipe.get("anchor1_top_y"),
+        recipe.get("r1_top_y"),
+        roi_anchor.get("ROI1_top_y"),
+        marker_anchor.get("marker1_top_y"),
+        r_anchor.get("R1_top_y"),
+        roi1_box[1] if roi1_box else None,
+    )
+
+    roi2_top_y = _first_not_none(
+        recipe.get("roi2_top_y"),
+        recipe.get("marker2_top_y"),
+        recipe.get("anchor2_top_y"),
+        recipe.get("r2_top_y"),
+        roi_anchor.get("ROI2_top_y"),
+        marker_anchor.get("marker2_top_y"),
+        r_anchor.get("R2_top_y"),
+        roi2_box[1] if roi2_box else None,
+    )
+
+    # ------------------------------------------------------------------
+    # ONE REVOLUTION
+    # ------------------------------------------------------------------
+    one_rev = _first_not_none(
+        recipe.get("one_rev_height"),
+        recipe.get("circumference_px"),
+        roi_anchor.get("one_rev_height"),
+        marker_anchor.get("one_rev_height"),
+        r_anchor.get("one_rev_height"),
+    )
+
+    if one_rev is None and roi1_top_y is not None and roi2_top_y is not None:
+        one_rev = float(roi2_top_y) - float(roi1_top_y)
+
+    if roi1_top_y is None:
+        raise ValueError(
+            "Recipe needs roi1_box/roi1_top_y "
+            "(old r1_box/r1_top_y is also supported)."
+        )
+
+    if one_rev is None or float(one_rev) <= 0:
+        raise ValueError(
+            "Recipe needs a positive one_rev_height/circumference_px "
+            "or both ROI1 and ROI2 taught positions."
+        )
+
+    if roi2_top_y is None:
+        roi2_top_y = float(roi1_top_y) + float(one_rev)
+
+    # ------------------------------------------------------------------
+    # ROI X POSITION
+    # The actual ROI box takes priority over old band_cols.
+    # ------------------------------------------------------------------
+    band = recipe.get("band_cols")
+    expected = recipe.get("expected_center")
+
+    if roi1_box is not None:
+        band_x1 = int(roi1_box[0])
+        band_x2 = int(roi1_box[2])
+        expected_x = int(round((roi1_box[0] + roi1_box[2]) / 2.0))
+        expected_y = int(round((roi1_box[1] + roi1_box[3]) / 2.0))
+    else:
+        if not isinstance(band, (list, tuple)) or len(band) != 2:
+            raise ValueError(
+                "Recipe needs roi1_box (preferred) or band_cols=[x1,x2]."
+            )
+
+        band_x1 = int(round(float(band[0])))
+        band_x2 = int(round(float(band[1])))
+
+        if isinstance(expected, (list, tuple)) and len(expected) == 2:
+            expected_x = int(round(float(expected[0])))
+            expected_y = int(round(float(expected[1])))
+        else:
+            expected_x = (band_x1 + band_x2) // 2
+            expected_y = int(round(float(roi1_top_y)))
+
+    if band_x2 <= band_x1:
+        raise ValueError("Invalid ROI X range in recipe.")
+
+    # ------------------------------------------------------------------
+    # NORMALIZE TO THE INTERNAL FIELDS USED BY THE EXISTING DETECTOR.
+    # The detection/crop algorithm below is unchanged.
+    # ------------------------------------------------------------------
+    recipe["_r1_top_y"] = int(round(float(roi1_top_y)))
+    recipe["_r2_top_y"] = int(round(float(roi2_top_y)))
+    recipe["_one_rev_height"] = int(round(float(one_rev)))
+
+    recipe["_band_x1"] = int(band_x1)
+    recipe["_band_x2"] = int(band_x2)
+    recipe["_expected_x"] = int(expected_x)
+    recipe["_expected_y"] = int(expected_y)
+
+    recipe["_search_margin_y"] = int(
+        round(float(recipe.get("search_margin_y", R1_PRIMARY_Y_MARGIN)))
+    )
+
+    recipe["_score_threshold"] = float(
+        recipe.get("score_threshold", FINAL_MIN_SCORE)
+    )
+
+    # Sidewall1 must always search LEFT.
+    roi_side = str(recipe.get("roi_side", "left")).lower()
+    if FORCE_SIDEWALL1_LEFT:
+        roi_side = "left"
+    if roi_side not in {"left", "right"}:
+        roi_side = "left"
+    recipe["_roi_side"] = roi_side
+
+    recipe["_roi_name"] = str(
+        recipe.get(
+            "roi_name",
+            recipe.get(
+                "marker_name",
+                recipe.get("template_name", "ROI"),
+            ),
+        )
+    )
+
+    recipe["_roi1_box"] = roi1_box
+    recipe["_roi2_box"] = roi2_box
+
+    # ------------------------------------------------------------------
+    # SKU / ROI-SPECIFIC GEOMETRY
+    # ------------------------------------------------------------------
+    # Different SKUs can use completely different taught ROIs.  Do not assume
+    # ROI2 has the same absolute X coordinate as ROI1.  When both taught boxes
+    # exist, store the taught relative shift and reproduce that shift at runtime.
+    if roi1_box is not None:
+        roi_width = max(1, int(roi1_box[2] - roi1_box[0]))
+        roi_height = max(1, int(roi1_box[3] - roi1_box[1]))
+    else:
+        roi_width = max(1, int(band_x2 - band_x1))
+        roi_height = 0
+
+    if roi1_box is not None and roi2_box is not None:
+        expected_roi_dx = int(roi2_box[0] - roi1_box[0])
+    else:
+        expected_roi_dx = int(recipe.get("expected_roi_dx", 0))
+
+    recipe["_roi_width"] = int(roi_width)
+    recipe["_roi_height"] = int(roi_height)
+    recipe["_expected_roi_dx"] = int(expected_roi_dx)
+
+    # ROI1 search follows the recipe search margin by default instead of a
+    # single hard-coded margin that only suits one SKU.
+    recipe["_fast_r1_y_margin"] = max(
+        150,
+        int(round(float(
+            recipe.get(
+                "fast_r1_y_margin",
+                recipe.get("search_margin_y", FAST_R1_Y_MARGIN),
+            )
+        ))),
+    )
+
+    recipe["_fast_r1_x_margin"] = max(
+        20,
+        int(round(float(
+            recipe.get(
+                "fast_r1_x_margin",
+                recipe.get(
+                    "search_margin_x",
+                    max(
+                        FAST_R1_X_MARGIN,
+                        min(EXTRA_X_MARGIN, max(1, roi_width // 2)),
+                    ),
+                ),
+            )
+        ))),
+    )
+
+    # ROI2 is predicted from the detected ROI1.  Its fast search window is
+    # recipe-driven and automatically made large enough for SKU-to-SKU
+    # circumference variation while remaining much smaller than a full scan.
+    rev_tolerance = max(
+        REV_DISTANCE_TOLERANCE_MIN,
+        int(round(recipe["_one_rev_height"] * REV_DISTANCE_TOLERANCE_RATIO)),
+    )
+
+    recipe["_fast_r2_y_margin"] = max(
+        FAST_R2_JUMP_Y_MARGIN,
+        int(round(float(
+            recipe.get(
+                "fast_r2_y_margin",
+                recipe.get(
+                    "r2_search_margin_y",
+                    min(R2_PRIMARY_Y_MARGIN, rev_tolerance),
+                ),
+            )
+        ))),
+    )
+
+    recipe["_fast_r2_x_pad"] = max(
+        FAST_R2_JUMP_X_PAD,
+        int(round(float(
+            recipe.get(
+                "fast_r2_x_pad",
+                recipe.get(
+                    "r2_search_margin_x",
+                    min(R2_X_PAD, max(FAST_R2_JUMP_X_PAD, roi_width // 2)),
+                ),
+            )
+        ))),
+    )
+
+    recipe["_pair_x_tolerance"] = max(
+        1,
+        int(round(float(
+            recipe.get("pair_x_tolerance", MAX_PAIR_X_DISTANCE)
+        ))),
+    )
+
+    method = int(recipe.get("method", 5))
+    if method == 5:
+        recipe["_method"] = cv2.TM_CCOEFF_NORMED
+    elif method == 3:
+        recipe["_method"] = cv2.TM_CCORR_NORMED
+    elif method == 1:
+        recipe["_method"] = cv2.TM_SQDIFF
+    else:
+        recipe["_method"] = cv2.TM_CCOEFF_NORMED
+
+    recipe["_model"] = str(
+        recipe.get(
+            "model",
+            recipe.get("roi_name", "ANY_ROI"),
+        )
+    )
+
+    return recipe
+
+
+def get_runtime_threshold(recipe: dict) -> float:
+    return float(recipe.get("_score_threshold", FINAL_MIN_SCORE))
+
+
+# ============================================================
+# 11. TEMPLATE CACHE
+# ============================================================
+def build_template_cache(template: np.ndarray, scales) -> dict:
+    cache = {}
+    for scale in scales:
+        scale = float(scale)
+        scaled = resize_image(template, scale)
+        coarse = resize_image(scaled, FAST_SEARCH_SCALE)
+
+        # Extra representations are used only by the phase-independent search.
+        # They do not alter the existing detector or crop logic.
+        clahe = cv2.createCLAHE(
+            clipLimit=float(IDENTITY_CLAHE_CLIP),
+            tileGridSize=(
+                max(2, int(IDENTITY_CLAHE_GRID)),
+                max(2, int(IDENTITY_CLAHE_GRID)),
+            ),
+        )
+        coarse_clahe = clahe.apply(np.ascontiguousarray(coarse))
+        coarse_gradient = _identity_gradient(
+            np.ascontiguousarray(coarse)
+        )
+
+        entry = {
+            "scale": scale,
+            "gray": np.ascontiguousarray(scaled),
+            "coarse_gray": np.ascontiguousarray(coarse),
+            "coarse_clahe": np.ascontiguousarray(coarse_clahe),
+            "coarse_gradient": np.ascontiguousarray(coarse_gradient),
+            "width": int(scaled.shape[1]),
+            "height": int(scaled.shape[0]),
+        }
+
+        # Do not spend startup CPU/memory creating edges unless edge verification
+        # is actually enabled.
+        if USE_FINAL_EDGE_CHECK:
+            entry["edges"] = make_edges(scaled)
+
+        cache[scale] = entry
+
+    return cache
+
+
+# ============================================================
+# 12A. ULTRA-FAST RECIPE-ONLY PRIMARY BAND
+# ============================================================
+def get_fast_recipe_band(raw_shape, recipe) -> tuple[int, int]:
+    """
+    Primary production X band.
+
+    This intentionally skips tyre-boundary analysis. The current SKU recipe
+    already tells us where the taught LEFT-side ROI lives.
+
+    If this fast band fails, the original boundary-aware/full-side fallback is
+    still available.
+    """
+    _, w = raw_shape[:2]
+
+    margin = int(
+        recipe.get("_fast_r1_x_margin", FAST_R1_X_MARGIN)
+    )
+
+    x0 = int(recipe["_band_x1"]) - margin
+    x1 = int(recipe["_band_x2"]) + margin
+
+    # Sidewall1 is LEFT. Do not let the normal fast search wander to the right
+    # half where similar tyre text may create false matches.
+    left_limit = max(1, w // 2 + 1)
+
+    x0 = max(0, min(x0, left_limit - 1))
+    x1 = max(x0 + 1, min(x1, left_limit))
+    return int(x0), int(x1)
+
+
+# ============================================================
+# 12. SIDEWALL1 SEARCH BANDS
+# ============================================================
+def get_sidewall_band(raw_shape, recipe, boundary) -> tuple[int, int]:
+    """
+    Full detected SIDEWALL half.
+
+    For SIDEWALL2 this is from tyre/image midpoint to the detected RIGHT tyre
+    edge. This is the geometry fallback if the narrow recipe X band is shifted.
+    """
+    _, w = raw_shape[:2]
+
+    if recipe["_roi_side"] == "right":
+        x0 = max(boundary["left_edge"], boundary["mid"])
+        x1 = boundary["right_edge"] + 1
+    else:
+        x0 = boundary["left_edge"]
+        x1 = min(boundary["right_edge"] + 1, boundary["mid"] + 1)
+
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    return x0, x1
+
+
+def get_recipe_band(raw_shape, recipe, boundary) -> tuple[int, int]:
+    """
+    Fast PRIMARY band.
+
+    First use the taught recipe X band, but clip it to the detected tyre side.
+    If that intersection becomes invalid, use the full sidewall band.
+    """
+    _, w = raw_shape[:2]
+    side_x0, side_x1 = get_sidewall_band(raw_shape, recipe, boundary)
+
+    if USE_RECIPE_BAND:
+        x0 = max(side_x0, recipe["_band_x1"] - EXTRA_X_MARGIN)
+        x1 = min(side_x1, recipe["_band_x2"] + EXTRA_X_MARGIN)
+        if x1 - x0 < 10:
+            x0, x1 = side_x0, side_x1
+    else:
+        x0, x1 = side_x0, side_x1
+
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    return x0, x1
+
+
+# ============================================================
+# 13. FULL-RES MATCH IN A SMALL WINDOW
+# ============================================================
+def match_fullres_window(
+    raw: np.ndarray,
+    template_data: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    method: int,
+):
+    h, w = raw.shape[:2]
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    y0 = max(0, min(int(y0), h - 1))
+    y1 = max(y0 + 1, min(int(y1), h))
+
+    tpl = template_data["gray"]
+    th, tw = tpl.shape[:2]
+    roi = raw[y0:y1, x0:x1]
+
+    if roi.shape[0] < th or roi.shape[1] < tw:
+        return None
+
+    # Performance-only: avoid copying if the slice is already contiguous.
+    if not roi.flags.c_contiguous:
+        roi = np.ascontiguousarray(roi)
+
+    result = cv2.matchTemplate(roi, tpl, method)
+    min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
+    score, use_min = normalize_match_score(method, min_val, max_val)
+    loc = min_loc if use_min else max_loc
+
+    return {
+        "score": float(score),
+        "x": int(x0 + loc[0]),
+        "y": int(y0 + loc[1]),
+        "template_w": int(tw),
+        "template_h": int(th),
+    }
+
+
+# ============================================================
+# 14. COARSE-TO-FINE MATCH
+# ============================================================
+def coarse_to_fine_match(
+    raw: np.ndarray,
+    template_data: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    method: int,
+):
+    """
+    Search a large ROI at FAST_SEARCH_SCALE, map the result back to raw pixels,
+    then refine around that location at full resolution.
+
+    The returned X/Y are always ORIGINAL raw-image coordinates.
+    """
+    h, w = raw.shape[:2]
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    y0 = max(0, min(int(y0), h - 1))
+    y1 = max(y0 + 1, min(int(y1), h))
+
+    tpl_coarse = template_data["coarse_gray"]
+    cth, ctw = tpl_coarse.shape[:2]
+    roi = raw[y0:y1, x0:x1]
+
+    if roi.shape[0] < template_data["height"] or roi.shape[1] < template_data["width"]:
+        return None
+
+    # Downscale ONLY the search ROI for locating the approximate candidate.
+    coarse_w = max(1, int(round(roi.shape[1] * FAST_SEARCH_SCALE)))
+    coarse_h = max(1, int(round(roi.shape[0] * FAST_SEARCH_SCALE)))
+    coarse_roi = cv2.resize(roi, (coarse_w, coarse_h), interpolation=cv2.INTER_AREA)
+
+    if coarse_roi.shape[0] < cth or coarse_roi.shape[1] < ctw:
+        return None
+
+    result = cv2.matchTemplate(coarse_roi, tpl_coarse, method)
+    min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
+    _, use_min = normalize_match_score(method, min_val, max_val)
+    loc = min_loc if use_min else max_loc
+
+    # Map approximate top-left from coarse ROI back to raw coordinates.
+    approx_x = int(round(x0 + loc[0] / FAST_SEARCH_SCALE))
+    approx_y = int(round(y0 + loc[1] / FAST_SEARCH_SCALE))
+
+    tw = template_data["width"]
+    th = template_data["height"]
+
+    # Tiny full-res refinement area. This is where the final coordinate comes
+    # from, so crop accuracy is not reduced by the coarse search.
+    rx0 = max(x0, approx_x - REFINE_X_PAD)
+    rx1 = min(x1, approx_x + tw + REFINE_X_PAD)
+    ry0 = max(y0, approx_y - REFINE_Y_PAD)
+    ry1 = min(y1, approx_y + th + REFINE_Y_PAD)
+
+    refined = match_fullres_window(raw, template_data, rx0, rx1, ry0, ry1, method)
+    if refined is None:
+        return None
+
+    refined["coarse_x"] = approx_x
+    refined["coarse_y"] = approx_y
+    return refined
+
+
+# ============================================================
+# 15. SEARCH BEST R - EXACT SCALE FIRST, FALLBACK SCALES ON DEMAND
+# ============================================================
+def search_best_r_fast(
+    raw: np.ndarray,
+    template_cache: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    recipe: dict,
+    expected_x: int | None = None,
+    expected_y: int | None = None,
+    label: str = "R",
+    preferred_scale: float | None = None,
+    allow_fallback_scales: bool = True,
+):
+    """
+    Same detection logic as before, but avoids duplicate ROI resize work.
+
+    OLD runtime behavior:
+        for every template scale:
+            crop same ROI -> resize same ROI -> match -> full-res refine
+
+    NEW runtime behavior:
+        crop ROI once -> resize ROI once
+        then reuse that exact coarse ROI for every existing template scale.
+
+    The following are unchanged:
+      - FAST_SEARCH_SCALE
+      - template scales and order
+      - matchTemplate method
+      - recipe threshold
+      - expected-X/Y tie breaker
+      - early-stop conditions
+      - final full-resolution refinement
+      - returned raw-image coordinates
+    """
+    h, w = raw.shape[:2]
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    y0 = max(0, min(int(y0), h - 1))
+    y1 = max(y0 + 1, min(int(y1), h))
+
+    roi = raw[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+
+    threshold = get_runtime_threshold(recipe)
+    method = recipe["_method"]
+
+    if preferred_scale is None:
+        first_scale = PRIMARY_TEMPLATE_SCALE
+    else:
+        first_scale = float(preferred_scale)
+
+    ordered_scales = [float(first_scale)]
+    if allow_fallback_scales and TRY_FALLBACK_SCALES:
+        for s in TEMPLATE_SCALES:
+            s = float(s)
+            if all(abs(s - e) > 1e-9 for e in ordered_scales):
+                ordered_scales.append(s)
+
+    # Same coarse image that coarse_to_fine_match() created before, but only ONCE.
+    coarse_w = max(1, int(round(roi.shape[1] * FAST_SEARCH_SCALE)))
+    coarse_h = max(1, int(round(roi.shape[0] * FAST_SEARCH_SCALE)))
+    coarse_roi = cv2.resize(
+        roi,
+        (coarse_w, coarse_h),
+        interpolation=cv2.INTER_AREA,
+    )
+    best = None
+
+    for index, scale in enumerate(ordered_scales):
+        data = template_cache.get(float(scale))
+        if data is None:
+            continue
+
+        # Preserve original physical-fit rule.
+        if (
+            roi.shape[0] < int(data["height"])
+            or roi.shape[1] < int(data["width"])
+        ):
+            continue
+
+        tpl_coarse = data["coarse_gray"]
+        cth, ctw = tpl_coarse.shape[:2]
+        if coarse_roi.shape[0] < cth or coarse_roi.shape[1] < ctw:
+            continue
+
+        result_map = cv2.matchTemplate(
+            coarse_roi,
+            tpl_coarse,
+            method,
+        )
+        min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result_map)
+        _, use_min = normalize_match_score(method, min_val, max_val)
+        loc = min_loc if use_min else max_loc
+
+        approx_x = int(round(x0 + loc[0] / FAST_SEARCH_SCALE))
+        approx_y = int(round(y0 + loc[1] / FAST_SEARCH_SCALE))
+
+        tw = int(data["width"])
+        th = int(data["height"])
+
+        # Same tiny full-resolution refinement used by the original code.
+        rx0 = max(x0, approx_x - REFINE_X_PAD)
+        rx1 = min(x1, approx_x + tw + REFINE_X_PAD)
+        ry0 = max(y0, approx_y - REFINE_Y_PAD)
+        ry1 = min(y1, approx_y + th + REFINE_Y_PAD)
+
+        refined = match_fullres_window(
+            raw,
+            data,
+            rx0,
+            rx1,
+            ry0,
+            ry1,
+            method,
+        )
+        if refined is None:
+            continue
+
+        candidate = {
+            "name": label,
+            "x": refined["x"],
+            "y": refined["y"],
+            "score": refined["score"],
+            "gray_score": refined["score"],
+            "edge_score": -1.0,
+            "template_scale": float(scale),
+            "template_w": data["width"],
+            "template_h": data["height"],
+            "search_x1": int(x0),
+            "search_x2": int(x1),
+            "search_y1": int(y0),
+            "search_y2": int(y1),
+            "coarse_x": approx_x,
+            "coarse_y": approx_y,
+        }
+
+        # Same recipe tie-breaker.
+        if expected_x is not None and expected_y is not None:
+            dx = abs(
+                candidate["x"]
+                + candidate["template_w"] // 2
+                - expected_x
+            )
+            dy = abs(candidate["y"] - expected_y)
+            candidate["prior_score"] = candidate["score"] - (
+                0.00005 * dx + 0.000003 * dy
+            )
+        else:
+            candidate["prior_score"] = candidate["score"]
+
+        if VERBOSE_CANDIDATES:
+            print(
+                f"[{label}] scale={scale:.2f} "
+                f"{candidate_summary(candidate)}"
+            )
+
+        if best is None or candidate["prior_score"] > best["prior_score"]:
+            best = candidate
+
+        # SAME original early-stop rules.
+        if (
+            index == 0
+            and candidate["score"] >= max(threshold, PRIMARY_SCORE_STOP)
+        ):
+            break
+
+        if (
+            index == 0
+            and candidate["score"] >= threshold + 0.06
+        ):
+            break
+
+    return best
+
+
+def _search_r2_predicted_reuse(
+    raw: np.ndarray,
+    template_cache: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    recipe: dict,
+    expected_x: int,
+    expected_y: int,
+    preferred_scale: float,
+):
+    """
+    Preserve the original TWO-STAGE R2 decision without recomputing work.
+
+    Original logic:
+      1) preferred scale only
+      2) if score < threshold, search same window again with all scales
+
+    Optimized logic:
+      - resize the same predicted R2 ROI once
+      - calculate preferred scale once
+      - if low, reuse that result and test only the remaining scales
+
+    Returns:
+      preferred_candidate, best_multiscale_candidate
+    """
+    h, w = raw.shape[:2]
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    y0 = max(0, min(int(y0), h - 1))
+    y1 = max(y0 + 1, min(int(y1), h))
+
+    roi = raw[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None, None
+
+    method = recipe["_method"]
+    threshold = get_runtime_threshold(recipe)
+
+    coarse_w = max(1, int(round(roi.shape[1] * FAST_SEARCH_SCALE)))
+    coarse_h = max(1, int(round(roi.shape[0] * FAST_SEARCH_SCALE)))
+    coarse_roi = cv2.resize(
+        roi,
+        (coarse_w, coarse_h),
+        interpolation=cv2.INTER_AREA,
+    )
+    def evaluate_scale(scale: float, label: str):
+        data = template_cache.get(float(scale))
+        if data is None:
+            return None
+
+        if (
+            roi.shape[0] < int(data["height"])
+            or roi.shape[1] < int(data["width"])
+        ):
+            return None
+
+        tpl_coarse = data["coarse_gray"]
+        cth, ctw = tpl_coarse.shape[:2]
+        if coarse_roi.shape[0] < cth or coarse_roi.shape[1] < ctw:
+            return None
+
+        result_map = cv2.matchTemplate(
+            coarse_roi,
+            tpl_coarse,
+            method,
+        )
+        min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result_map)
+        _, use_min = normalize_match_score(method, min_val, max_val)
+        loc = min_loc if use_min else max_loc
+
+        approx_x = int(round(x0 + loc[0] / FAST_SEARCH_SCALE))
+        approx_y = int(round(y0 + loc[1] / FAST_SEARCH_SCALE))
+
+        tw = int(data["width"])
+        th = int(data["height"])
+
+        rx0 = max(x0, approx_x - REFINE_X_PAD)
+        rx1 = min(x1, approx_x + tw + REFINE_X_PAD)
+        ry0 = max(y0, approx_y - REFINE_Y_PAD)
+        ry1 = min(y1, approx_y + th + REFINE_Y_PAD)
+
+        refined = match_fullres_window(
+            raw,
+            data,
+            rx0,
+            rx1,
+            ry0,
+            ry1,
+            method,
+        )
+        if refined is None:
+            return None
+
+        candidate = {
+            "name": label,
+            "x": refined["x"],
+            "y": refined["y"],
+            "score": refined["score"],
+            "gray_score": refined["score"],
+            "edge_score": -1.0,
+            "template_scale": float(scale),
+            "template_w": data["width"],
+            "template_h": data["height"],
+            "search_x1": int(x0),
+            "search_x2": int(x1),
+            "search_y1": int(y0),
+            "search_y2": int(y1),
+            "coarse_x": approx_x,
+            "coarse_y": approx_y,
+        }
+
+        dx = abs(
+            candidate["x"]
+            + candidate["template_w"] // 2
+            - expected_x
+        )
+        dy = abs(candidate["y"] - expected_y)
+        candidate["prior_score"] = candidate["score"] - (
+            0.00005 * dx + 0.000003 * dy
+        )
+
+        if VERBOSE_CANDIDATES:
+            print(
+                f"[{label}] scale={scale:.2f} "
+                f"{candidate_summary(candidate)}"
+            )
+
+        return candidate
+
+    preferred_scale = float(preferred_scale)
+    preferred = evaluate_scale(
+        preferred_scale,
+        "R2-predicted",
+    )
+
+    # SAME original decision: if preferred scale clears recipe threshold,
+    # return before trying fallback scales.
+    if preferred is not None and preferred["score"] >= threshold:
+        return preferred, preferred
+
+    best = preferred
+
+    ordered_scales = [preferred_scale]
+    if TRY_FALLBACK_SCALES:
+        for s in TEMPLATE_SCALES:
+            s = float(s)
+            if all(abs(s - e) > 1e-9 for e in ordered_scales):
+                ordered_scales.append(s)
+
+    # Preferred result is already known; test only the remaining scales.
+    for scale in ordered_scales[1:]:
+        candidate = evaluate_scale(
+            scale,
+            "R2-predicted-scales",
+        )
+        if candidate is None:
+            continue
+        if best is None or candidate["prior_score"] > best["prior_score"]:
+            best = candidate
+
+    return preferred, best
+
+
+# ============================================================
+# 16. OPTIONAL LOCAL EDGE VERIFICATION
+# ============================================================
+def edge_verify(raw: np.ndarray, candidate: dict, template_cache: dict) -> float:
+    scale = float(candidate["template_scale"])
+    data = template_cache[scale]
+    tw = data["width"]
+    th = data["height"]
+    x = candidate["x"]
+    y = candidate["y"]
+
+    patch = raw[y:y + th, x:x + tw]
+    if patch.shape[:2] != (th, tw):
+        return -1.0
+
+    patch_edges = make_edges(patch)
+    template_edges = data.get("edges")
+    if template_edges is None:
+        template_edges = make_edges(data["gray"])
+
+    score_map = cv2.matchTemplate(patch_edges, template_edges, cv2.TM_CCOEFF_NORMED)
+    return float(score_map[0, 0])
+
+
+def finalize_r_score(raw: np.ndarray, candidate: dict, template_cache: dict) -> dict:
+    out = dict(candidate)
+    gray_score = float(candidate["gray_score"])
+
+    if not USE_FINAL_EDGE_CHECK:
+        out["edge_score"] = -1.0
+        out["score"] = gray_score
+        return out
+
+    edge_score = edge_verify(raw, candidate, template_cache)
+    out["edge_score"] = float(edge_score)
+    if edge_score >= 0:
+        out["score"] = (
+            FINAL_GRAY_WEIGHT * gray_score + FINAL_EDGE_WEIGHT * edge_score
+        )
+    else:
+        out["score"] = gray_score
+    return out
+
+
+# ============================================================
+# 16B. TEMPLATE IDENTITY VERIFICATION
+# ============================================================
+def _identity_corr(a: np.ndarray, b: np.ndarray) -> float:
+    """Return normalized correlation for two same-sized grayscale arrays."""
+    if a is None or b is None:
+        return -1.0
+
+    if a.shape != b.shape or a.size == 0:
+        return -1.0
+
+    aa = np.ascontiguousarray(a)
+    bb = np.ascontiguousarray(b)
+
+    # Near-flat patches are not reliable template identities.
+    if float(np.std(aa)) < 1e-6 or float(np.std(bb)) < 1e-6:
+        return -1.0
+
+    score = cv2.matchTemplate(
+        aa,
+        bb,
+        cv2.TM_CCOEFF_NORMED,
+    )
+
+    value = float(score[0, 0])
+    if not np.isfinite(value):
+        return -1.0
+
+    return value
+
+
+def _identity_gradient(image: np.ndarray) -> np.ndarray:
+    """Brightness-robust structural representation."""
+    gx = cv2.Sobel(
+        image,
+        cv2.CV_32F,
+        1,
+        0,
+        ksize=3,
+    )
+    gy = cv2.Sobel(
+        image,
+        cv2.CV_32F,
+        0,
+        1,
+        ksize=3,
+    )
+    mag = cv2.magnitude(gx, gy)
+
+    out = cv2.normalize(
+        mag,
+        None,
+        0,
+        255,
+        cv2.NORM_MINMAX,
+    )
+    return out.astype(np.uint8)
+
+
+def _candidate_identity_status(
+    raw: np.ndarray,
+    candidate: dict | None,
+    template_cache: dict,
+    recipe: dict,
+):
+    """
+    Verify that a detected candidate is actually the CURRENT taught ROI.
+
+    This is separate from search geometry. It prevents a different sidewall
+    feature from being accepted only because another similar feature happens
+    to be one tyre revolution away.
+    """
+    if candidate is None:
+        return False, {
+            "score": -1.0,
+            "gray": -1.0,
+            "clahe": -1.0,
+            "gradient": -1.0,
+            "required": 1.0,
+        }
+
+    scale = float(candidate["template_scale"])
+    data = template_cache.get(scale)
+
+    if data is None:
+        return False, {
+            "score": -1.0,
+            "gray": -1.0,
+            "clahe": -1.0,
+            "gradient": -1.0,
+            "required": 1.0,
+        }
+
+    template = data["gray"]
+    th, tw = template.shape[:2]
+
+    x = int(candidate["x"])
+    y = int(candidate["y"])
+
+    if (
+        x < 0
+        or y < 0
+        or x + tw > raw.shape[1]
+        or y + th > raw.shape[0]
+    ):
+        return False, {
+            "score": -1.0,
+            "gray": -1.0,
+            "clahe": -1.0,
+            "gradient": -1.0,
+            "required": 1.0,
+        }
+
+    patch = np.ascontiguousarray(
+        raw[y:y + th, x:x + tw]
+    )
+
+    # 1) Exact grayscale structural correlation.
+    gray_score = _identity_corr(
+        patch,
+        template,
+    )
+
+    # 2) Contrast-normalized correlation for brightness changes.
+    grid = max(2, int(IDENTITY_CLAHE_GRID))
+    clahe = cv2.createCLAHE(
+        clipLimit=float(IDENTITY_CLAHE_CLIP),
+        tileGridSize=(grid, grid),
+    )
+
+    patch_clahe = clahe.apply(patch)
+    template_clahe = clahe.apply(template)
+
+    clahe_score = _identity_corr(
+        patch_clahe,
+        template_clahe,
+    )
+
+    # 3) Gradient structure correlation.
+    patch_grad = _identity_gradient(patch)
+    template_grad = _identity_gradient(template)
+
+    gradient_score = _identity_corr(
+        patch_grad,
+        template_grad,
+    )
+
+    structure_score = (
+        float(IDENTITY_CLAHE_WEIGHT)
+        * max(-1.0, clahe_score)
+        + float(IDENTITY_GRADIENT_WEIGHT)
+        * max(-1.0, gradient_score)
+    )
+
+    # Use whichever representation gives stronger evidence while still
+    # requiring actual template structure.
+    identity_score = max(
+        gray_score,
+        structure_score,
+    )
+
+    recipe_threshold = get_runtime_threshold(recipe)
+
+    required = float(
+        recipe.get(
+            "identity_min_score",
+            max(
+                IDENTITY_ABSOLUTE_MIN,
+                recipe_threshold - IDENTITY_THRESHOLD_RELAX,
+            ),
+        )
+    )
+
+    passed = bool(
+        np.isfinite(identity_score)
+        and identity_score >= required
+    )
+
+    return passed, {
+        "score": float(identity_score),
+        "gray": float(gray_score),
+        "clahe": float(clahe_score),
+        "gradient": float(gradient_score),
+        "required": float(required),
+    }
+
+
+def _pair_identity_status(
+    raw: np.ndarray,
+    top: dict | None,
+    bottom: dict | None,
+    template_cache: dict,
+    recipe: dict,
+):
+    if not REQUIRE_TEMPLATE_IDENTITY:
+        return True, {
+            "top": {"score": 1.0, "required": 0.0},
+            "bottom": {"score": 1.0, "required": 0.0},
+        }
+
+    top_ok, top_metrics = _candidate_identity_status(
+        raw,
+        top,
+        template_cache,
+        recipe,
+    )
+
+    bottom_ok, bottom_metrics = _candidate_identity_status(
+        raw,
+        bottom,
+        template_cache,
+        recipe,
+    )
+
+    return bool(top_ok and bottom_ok), {
+        "top": top_metrics,
+        "bottom": bottom_metrics,
+    }
+
+
+
+# ============================================================
+# 16C-FAST. LIGHTWEIGHT PHASE PREFILTER
+# ============================================================
+def _fast_prefilter_candidate_from_approx(
+    raw: np.ndarray,
+    template_data: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    approx_x: int,
+    approx_y: int,
+    recipe: dict,
+    label: str,
+):
+    """
+    Fast full-resolution refinement used only by the lightweight prefilter.
+
+    This is intentionally RAW template matching like the faster reference code.
+    The robust first-code identity/geometry checks still decide acceptance.
+    """
+    tw = int(template_data["width"])
+    th = int(template_data["height"])
+
+    rx0 = max(int(x0), int(approx_x) - REFINE_X_PAD)
+    rx1 = min(int(x1), int(approx_x) + tw + REFINE_X_PAD)
+
+    ry0 = max(int(y0), int(approx_y) - REFINE_Y_PAD)
+    ry1 = min(int(y1), int(approx_y) + th + REFINE_Y_PAD)
+
+    refined = match_fullres_window(
+        raw,
+        template_data,
+        rx0,
+        rx1,
+        ry0,
+        ry1,
+        recipe["_method"],
+    )
+
+    if refined is None:
+        return None
+
+    return {
+        "name": label,
+        "x": int(refined["x"]),
+        "y": int(refined["y"]),
+        "score": float(refined["score"]),
+        "gray_score": float(refined["score"]),
+        "edge_score": -1.0,
+        "template_scale": float(template_data["scale"]),
+        "template_w": int(template_data["width"]),
+        "template_h": int(template_data["height"]),
+        "search_x1": int(x0),
+        "search_x2": int(x1),
+        "search_y1": int(y0),
+        "search_y2": int(y1),
+        "coarse_x": int(approx_x),
+        "coarse_y": int(approx_y),
+        "prior_score": float(refined["score"]),
+    }
+
+
+def _fast_prefilter_top_candidates_for_scale(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    scale: float,
+):
+    """
+    Lightweight RAW phase search copied from the speed strategy of the second
+    code. Search only ROI1 locations that can have the next occurrence below.
+    The robust search remains available if this fast assumption does not hold.
+    """
+    h, _ = raw.shape[:2]
+    x0, x1 = band
+
+    data = template_cache.get(float(scale))
+    if data is None:
+        return []
+
+    tw = int(data["width"])
+    th = int(data["height"])
+    one_rev = int(recipe["_one_rev_height"])
+
+    r2_margin = int(
+        recipe.get(
+            "_fast_r2_y_margin",
+            FAST_R2_JUMP_Y_MARGIN,
+        )
+    )
+
+    max_r1_top = h - one_rev - th + r2_margin
+
+    if max_r1_top <= 0:
+        return []
+
+    search_y0 = 0
+    search_y1 = min(
+        h,
+        max_r1_top + th + REFINE_Y_PAD + 1,
+    )
+
+    roi = raw[search_y0:search_y1, x0:x1]
+
+    if roi.shape[0] < th or roi.shape[1] < tw:
+        return []
+
+    coarse_w = max(
+        1,
+        int(round(roi.shape[1] * FAST_SEARCH_SCALE)),
+    )
+    coarse_h = max(
+        1,
+        int(round(roi.shape[0] * FAST_SEARCH_SCALE)),
+    )
+
+    coarse_roi = cv2.resize(
+        roi,
+        (coarse_w, coarse_h),
+        interpolation=cv2.INTER_AREA,
+    )
+    coarse_roi = np.ascontiguousarray(coarse_roi)
+
+    tpl = data["coarse_gray"]
+    cth, ctw = tpl.shape[:2]
+
+    if coarse_roi.shape[0] < cth or coarse_roi.shape[1] < ctw:
+        return []
+
+    result = cv2.matchTemplate(
+        coarse_roi,
+        tpl,
+        recipe["_method"],
+    )
+
+    if result.size == 0:
+        return []
+
+    if recipe["_method"] in (
+        cv2.TM_SQDIFF,
+        cv2.TM_SQDIFF_NORMED,
+    ):
+        rank_map = -result
+    else:
+        rank_map = result
+
+    flat = rank_map.reshape(-1)
+    pool_n = min(
+        int(FAST_PHASE_PREFILTER_RAW_POOL),
+        int(flat.size),
+    )
+
+    if pool_n <= 0:
+        return []
+
+    if pool_n == flat.size:
+        flat_indices = np.argsort(flat)[::-1]
+    else:
+        part = np.argpartition(
+            flat,
+            -pool_n,
+        )[-pool_n:]
+        flat_indices = part[
+            np.argsort(flat[part])[::-1]
+        ]
+
+    result_w = int(rank_map.shape[1])
+
+    nms_y = max(
+        int(PHASE_NMS_Y_MIN),
+        int(th),
+    )
+    nms_x = max(
+        int(PHASE_NMS_X_MIN),
+        int(tw // 3),
+    )
+
+    selected_approx = []
+    candidates = []
+
+    for flat_index in flat_indices:
+        cy = int(flat_index // result_w)
+        cx = int(flat_index % result_w)
+
+        approx_x = int(
+            round(
+                x0
+                + cx / FAST_SEARCH_SCALE
+            )
+        )
+        approx_y = int(
+            round(
+                search_y0
+                + cy / FAST_SEARCH_SCALE
+            )
+        )
+
+        if approx_y < 0 or approx_y > max_r1_top:
+            continue
+
+        duplicate = False
+        for old_x, old_y in selected_approx:
+            if (
+                abs(approx_y - old_y) < nms_y
+                and abs(approx_x - old_x) < nms_x
+            ):
+                duplicate = True
+                break
+
+        if duplicate:
+            continue
+
+        candidate = _fast_prefilter_candidate_from_approx(
+            raw,
+            data,
+            x0,
+            x1,
+            search_y0,
+            search_y1,
+            approx_x,
+            approx_y,
+            recipe,
+            label="ROI1-fast-phase-prefilter",
+        )
+
+        if candidate is None:
+            continue
+
+        final_duplicate = False
+        for old in candidates:
+            if (
+                abs(candidate["y"] - old["y"]) < nms_y
+                and abs(candidate["x"] - old["x"]) < nms_x
+            ):
+                final_duplicate = True
+                break
+
+        if final_duplicate:
+            continue
+
+        selected_approx.append((approx_x, approx_y))
+        candidates.append(candidate)
+
+        if len(candidates) >= int(FAST_PHASE_PREFILTER_TOP_K):
+            break
+
+    candidates.sort(
+        key=lambda c: c["score"],
+        reverse=True,
+    )
+
+    return candidates
+
+
+def _fast_prefilter_evaluate_scale(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    scale: float,
+    threshold: float,
+    stop_event=None,
+):
+    """
+    Complete fast-prefilter work for ONE template scale:
+    ROI1 candidate search + ROI2 jump + geometry/identity checks.
+
+    Returns (strong_result_or_None, best_pair_in_this_scale, best_score).
+    This is the unchanged per-scale body of detect_phase_fast_prefilter_pair,
+    moved into a function so different scales can run on separate cores.
+    """
+    best_pair = None
+    best_pair_score = -1e9
+
+    r1_candidates = _fast_prefilter_top_candidates_for_scale(
+        raw,
+        recipe,
+        template_cache,
+        band,
+        scale,
+    )
+
+    if VERBOSE_CANDIDATES:
+        print(
+            f"[FAST PHASE] scale={scale:.2f} "
+            f"ROI1 candidates={len(r1_candidates)}"
+        )
+
+    for r1 in r1_candidates:
+        # Result no longer needed (an earlier scale already decided).
+        if stop_event is not None and stop_event.is_set():
+            return None, best_pair, best_pair_score
+
+        r1 = finalize_r_score(
+            raw,
+            r1,
+            template_cache,
+        )
+
+        r1_identity_ok, _ = _candidate_identity_status(
+            raw,
+            r1,
+            template_cache,
+            recipe,
+        )
+
+        if not (
+            r1["score"] >= threshold
+            or r1_identity_ok
+        ):
+            continue
+
+        # Fast code: jump directly to the expected next revolution.
+        r2 = _fast_jump_roi2(
+            raw,
+            recipe,
+            template_cache,
+            band,
+            r1,
+        )
+
+        if r2 is None:
+            continue
+
+        r2 = finalize_r_score(
+            raw,
+            r2,
+            template_cache,
+        )
+
+        top, bottom = (
+            (r1, r2)
+            if r1["y"] <= r2["y"]
+            else (r2, r1)
+        )
+
+        geometry_ok, _ = _geometry_status(
+            top,
+            bottom,
+            recipe,
+        )
+
+        if not geometry_ok:
+            continue
+
+        valid, _ = validate_pair(
+            top,
+            bottom,
+            recipe,
+        )
+
+        identity_ok, identity_metrics = _pair_identity_status(
+            raw,
+            top,
+            bottom,
+            template_cache,
+            recipe,
+        )
+
+        # SAME final acceptance semantics as the robust first code.
+        pair_ok = bool(
+            geometry_ok
+            and (
+                valid
+                or identity_ok
+            )
+        )
+
+        if not pair_ok:
+            continue
+
+        normal_score_ok = bool(
+            top["score"] >= threshold
+            and bottom["score"] >= threshold
+        )
+
+        id1 = float(
+            identity_metrics["top"]["score"]
+        )
+        id2 = float(
+            identity_metrics["bottom"]["score"]
+        )
+
+        pair_score = (
+            0.35 * float(top["score"])
+            + 0.35 * float(bottom["score"])
+            + 0.15 * id1
+            + 0.15 * id2
+        )
+
+        if normal_score_ok:
+            pair_score += 0.05
+
+        if pair_score > best_pair_score:
+            best_pair_score = pair_score
+            best_pair = (
+                top,
+                bottom,
+                scale,
+                pair_score,
+            )
+
+        # Strong proven pair: no need to spend time checking the rest.
+        if (
+            FAST_PHASE_STRONG_EARLY_STOP
+            and normal_score_ok
+            and identity_ok
+        ):
+            strong = (
+                top,
+                bottom,
+                f"fast_phase_prefilter_scale_{scale:.2f}",
+                "fast_phase_direct_one_rev",
+            )
+            return strong, best_pair, best_pair_score
+
+
+    return None, best_pair, best_pair_score
+
+
+def detect_phase_fast_prefilter_pair(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+):
+    """
+    Fast first attempt using the second code's lightweight phase strategy.
+
+    IMPORTANT:
+    It cannot bypass first-code validation. A returned pair must pass:
+        - normal revolution geometry
+        - and either normal recipe pair validation or robust template identity
+
+    Therefore failure simply falls through to the full robust detector.
+    """
+    band = _phase_search_band(
+        raw.shape,
+        recipe,
+    )
+
+    scales = [float(PRIMARY_TEMPLATE_SCALE)]
+
+    if (
+        FAST_PHASE_PREFILTER_TRY_SCALES
+        and TRY_FALLBACK_SCALES
+    ):
+        for s in TEMPLATE_SCALES:
+            s = float(s)
+            if all(
+                abs(s - existing) > 1e-9
+                for existing in scales
+            ):
+                scales.append(s)
+
+    threshold = get_runtime_threshold(recipe)
+
+    # PERFORMANCE ONLY: evaluate the first few scales completely (candidate
+    # search + ROI2 checks) at the same time on separate cores. Results are
+    # consumed below strictly in the original scale order with the original
+    # stop rules, so the selected pair is identical to the sequential version.
+    scale_futures = {}
+    stop_event = threading.Event()
+    if PARALLEL_SCALE_SEARCH and len(scales) > 1:
+        executor = _get_scale_executor()
+        for s in scales[:max(1, int(PARALLEL_SCALE_COUNT))]:
+            scale_futures[s] = executor.submit(
+                _fast_prefilter_evaluate_scale,
+                raw,
+                recipe,
+                template_cache,
+                band,
+                s,
+                threshold,
+                stop_event,
+            )
+
+    try:
+        return _consume_prefilter_scales(
+            raw, recipe, template_cache, band, scales,
+            threshold, scale_futures,
+        )
+    finally:
+        # Tell still-running background scales to stop early.
+        stop_event.set()
+        for f in scale_futures.values():
+            f.cancel()
+
+
+def _consume_prefilter_scales(
+    raw, recipe, template_cache, band, scales, threshold, scale_futures,
+):
+    """Use the per-scale results strictly in the original order."""
+    best_pair = None
+    best_pair_score = -1e9
+
+    for scale in scales:
+        future = scale_futures.pop(scale, None)
+        if future is not None:
+            strong, scale_best, scale_best_score = future.result()
+        else:
+            strong, scale_best, scale_best_score = _fast_prefilter_evaluate_scale(
+                raw,
+                recipe,
+                template_cache,
+                band,
+                scale,
+                threshold,
+            )
+
+        # Strong proven pair at this scale: same early return as before.
+        if strong is not None:
+            return strong
+
+        if scale_best is not None and scale_best_score > best_pair_score:
+            best_pair_score = scale_best_score
+            best_pair = scale_best
+
+        # As in the fast code, if exact scale already produced a normal-score
+        # pair, do not pay for neighboring template scales.
+        if (
+            best_pair is not None
+            and abs(
+                scale - PRIMARY_TEMPLATE_SCALE
+            ) < 1e-9
+        ):
+            top, bottom, _, _ = best_pair
+
+            identity_ok, _ = _pair_identity_status(
+                raw,
+                top,
+                bottom,
+                template_cache,
+                recipe,
+            )
+
+            if (
+                top["score"] >= threshold
+                and bottom["score"] >= threshold
+                and identity_ok
+            ):
+                break
+
+    if best_pair is None:
+        return (
+            None,
+            None,
+            "fast_phase_prefilter_failed",
+            "fast_phase_prefilter_failed",
+        )
+
+    top, bottom, scale, _ = best_pair
+
+    return (
+        top,
+        bottom,
+        f"fast_phase_prefilter_scale_{scale:.2f}",
+        "fast_phase_direct_one_rev",
+    )
+
+
+# ============================================================
+# 16C-0. ROBUST PHASE MATCHING HELPERS
+# ============================================================
+def _phase_clahe(image: np.ndarray) -> np.ndarray:
+    grid = max(2, int(IDENTITY_CLAHE_GRID))
+    clahe = cv2.createCLAHE(
+        clipLimit=float(IDENTITY_CLAHE_CLIP),
+        tileGridSize=(grid, grid),
+    )
+    return clahe.apply(np.ascontiguousarray(image))
+
+
+def _phase_safe_match_map(
+    image: np.ndarray,
+    template: np.ndarray,
+) -> np.ndarray | None:
+    """
+    Structural candidate-ranking map.
+
+    Always use CCOEFF_NORMED for the robust rank maps so raw/CLAHE/gradient
+    components have the same higher-is-better scale. The final candidate's
+    normal recipe score is still calculated with recipe["_method"].
+    """
+    if (
+        image is None
+        or template is None
+        or image.ndim != 2
+        or template.ndim != 2
+        or image.shape[0] < template.shape[0]
+        or image.shape[1] < template.shape[1]
+    ):
+        return None
+
+    result = cv2.matchTemplate(
+        np.ascontiguousarray(image),
+        np.ascontiguousarray(template),
+        cv2.TM_CCOEFF_NORMED,
+    )
+
+    if result is None or result.size == 0:
+        return None
+
+    return np.nan_to_num(
+        result.astype(np.float32, copy=False),
+        nan=-1.0,
+        posinf=1.0,
+        neginf=-1.0,
+    )
+
+
+def _phase_combined_rank_map(
+    image: np.ndarray,
+    template_gray: np.ndarray,
+    template_clahe: np.ndarray | None = None,
+    template_gradient: np.ndarray | None = None,
+):
+    """
+    Build one higher-is-better map from:
+      raw appearance + CLAHE appearance + gradient structure.
+
+    This map is used ONLY to decide which peaks deserve full-resolution
+    verification. It does not replace the existing recipe score/validation.
+    """
+    raw_map = _phase_safe_match_map(
+        image,
+        template_gray,
+    )
+    if raw_map is None:
+        return None, None
+
+    if not PHASE_ROBUST_CANDIDATE_RANKING:
+        return raw_map, {
+            "raw_map": raw_map,
+            "clahe_map": None,
+            "gradient_map": None,
+        }
+
+    clahe_image = _phase_clahe(image)
+
+    if template_clahe is None:
+        template_clahe = _phase_clahe(
+            template_gray
+        )
+
+    clahe_map = _phase_safe_match_map(
+        clahe_image,
+        template_clahe,
+    )
+
+    gradient_image = _identity_gradient(image)
+
+    if template_gradient is None:
+        template_gradient = _identity_gradient(
+            template_gray
+        )
+
+    gradient_map = _phase_safe_match_map(
+        gradient_image,
+        template_gradient,
+    )
+
+    # All match maps have identical dimensions because all template
+    # representations retain the same size.
+    combined = (
+        float(PHASE_RANK_RAW_WEIGHT) * raw_map
+    )
+
+    total_weight = float(PHASE_RANK_RAW_WEIGHT)
+
+    if clahe_map is not None:
+        combined = combined + (
+            float(PHASE_RANK_CLAHE_WEIGHT)
+            * clahe_map
+        )
+        total_weight += float(PHASE_RANK_CLAHE_WEIGHT)
+
+    if gradient_map is not None:
+        combined = combined + (
+            float(PHASE_RANK_GRADIENT_WEIGHT)
+            * gradient_map
+        )
+        total_weight += float(PHASE_RANK_GRADIENT_WEIGHT)
+
+    combined = combined / max(
+        total_weight,
+        1e-9,
+    )
+
+    return np.ascontiguousarray(combined), {
+        "raw_map": raw_map,
+        "clahe_map": clahe_map,
+        "gradient_map": gradient_map,
+    }
+
+
+def _phase_recipe_score_at_patch(
+    patch: np.ndarray,
+    template: np.ndarray,
+    method: int,
+) -> float:
+    """Normal recipe score at one exact candidate location."""
+    if patch.shape != template.shape:
+        return -1.0
+
+    result = cv2.matchTemplate(
+        np.ascontiguousarray(patch),
+        np.ascontiguousarray(template),
+        method,
+    )
+
+    min_val, max_val, _, _ = cv2.minMaxLoc(result)
+    score, _ = normalize_match_score(
+        method,
+        min_val,
+        max_val,
+    )
+    return float(score)
+
+
+def _phase_robust_match_window(
+    raw: np.ndarray,
+    template_data: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    recipe: dict,
+):
+    """
+    Brightness-robust full-resolution local refinement.
+
+    Location is selected from the combined rank map; normal candidate score
+    remains the recipe-method score at that exact location.
+    """
+    h, w = raw.shape[:2]
+
+    x0 = max(0, min(int(x0), w - 1))
+    x1 = max(x0 + 1, min(int(x1), w))
+    y0 = max(0, min(int(y0), h - 1))
+    y1 = max(y0 + 1, min(int(y1), h))
+
+    template = template_data["gray"]
+    th, tw = template.shape[:2]
+
+    roi = raw[y0:y1, x0:x1]
+
+    if (
+        roi.shape[0] < th
+        or roi.shape[1] < tw
+    ):
+        return None
+
+    rank_map, maps = _phase_combined_rank_map(
+        np.ascontiguousarray(roi),
+        template,
+        template_clahe=_phase_clahe(template),
+        template_gradient=_identity_gradient(template),
+    )
+
+    if rank_map is None:
+        return None
+
+    _, robust_score, _, loc = cv2.minMaxLoc(
+        rank_map
+    )
+
+    x = int(x0 + loc[0])
+    y = int(y0 + loc[1])
+
+    patch = raw[
+        y:y + th,
+        x:x + tw,
+    ]
+
+    normal_score = _phase_recipe_score_at_patch(
+        patch,
+        template,
+        recipe["_method"],
+    )
+
+    cy, cx = int(loc[1]), int(loc[0])
+
+    def map_value(name):
+        m = maps.get(name)
+        if m is None:
+            return -1.0
+        return float(m[cy, cx])
+
+    return {
+        "score": float(normal_score),
+        "x": x,
+        "y": y,
+        "template_w": int(tw),
+        "template_h": int(th),
+        "robust_score": float(robust_score),
+        "robust_raw": map_value("raw_map"),
+        "robust_clahe": map_value("clahe_map"),
+        "robust_gradient": map_value("gradient_map"),
+    }
+
+
+def _phase_peak_indices(
+    rank_map: np.ndarray,
+    peak_pool: int,
+):
+    flat = rank_map.reshape(-1)
+
+    pool_n = min(
+        max(1, int(peak_pool)),
+        int(flat.size),
+    )
+
+    if pool_n >= flat.size:
+        return np.argsort(flat)[::-1]
+
+    part = np.argpartition(
+        flat,
+        -pool_n,
+    )[-pool_n:]
+
+    return part[
+        np.argsort(flat[part])[::-1]
+    ]
+
+
+def _phase_local_roi2_candidates(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    r1: dict,
+    direction: int,
+):
+    """
+    Return several robust ROI2 candidates near +/- one revolution.
+
+    direction=+1:
+        candidate is treated as upper occurrence and ROI2 is below it.
+
+    direction=-1:
+        candidate is treated as lower occurrence and the matching previous
+        occurrence is searched one revolution above it.
+    """
+    h, _ = raw.shape[:2]
+    band_x0, band_x1 = band
+
+    direction = 1 if int(direction) >= 0 else -1
+
+    scale = float(r1["template_scale"])
+    data = template_cache.get(scale)
+    if data is None:
+        return []
+
+    template = data["gray"]
+    th, tw = template.shape[:2]
+
+    one_rev = int(recipe["_one_rev_height"])
+    expected_dx = int(
+        recipe.get("_expected_roi_dx", 0)
+    )
+
+    predicted_y = (
+        int(r1["y"])
+        + direction * one_rev
+    )
+    predicted_x = (
+        int(r1["x"])
+        + direction * expected_dx
+    )
+
+    x_pad = int(
+        recipe.get(
+            "_fast_r2_x_pad",
+            FAST_R2_JUMP_X_PAD,
+        )
+    )
+    y_margin = int(
+        recipe.get(
+            "_fast_r2_y_margin",
+            FAST_R2_JUMP_Y_MARGIN,
+        )
+    )
+
+    x0 = max(
+        int(band_x0),
+        predicted_x - x_pad,
+    )
+    x1 = min(
+        int(band_x1),
+        predicted_x + tw + x_pad,
+    )
+
+    y0 = max(
+        0,
+        predicted_y - y_margin,
+    )
+    y1 = min(
+        h,
+        predicted_y + th + y_margin,
+    )
+
+    if (
+        x1 <= x0
+        or y1 <= y0
+        or y1 - y0 < th
+        or x1 - x0 < tw
+    ):
+        return []
+
+    search_roi = np.ascontiguousarray(
+        raw[y0:y1, x0:x1]
+    )
+
+    rank_map, maps = _phase_combined_rank_map(
+        search_roi,
+        template,
+        template_clahe=_phase_clahe(template),
+        template_gradient=_identity_gradient(template),
+    )
+
+    if rank_map is None:
+        return []
+
+    result_w = int(rank_map.shape[1])
+    flat_indices = _phase_peak_indices(
+        rank_map,
+        PHASE_ROI2_PEAK_POOL,
+    )
+
+    nms_y = max(
+        30,
+        min(
+            int(th),
+            max(30, int(y_margin // 3)),
+        ),
+    )
+    nms_x = max(
+        15,
+        int(tw // 4),
+    )
+
+    candidates = []
+
+    for flat_index in flat_indices:
+        cy = int(flat_index // result_w)
+        cx = int(flat_index % result_w)
+
+        x = int(x0 + cx)
+        y = int(y0 + cy)
+
+        duplicate = False
+        for old in candidates:
+            if (
+                abs(y - old["y"]) < nms_y
+                and abs(x - old["x"]) < nms_x
+            ):
+                duplicate = True
+                break
+
+        if duplicate:
+            continue
+
+        patch = raw[
+            y:y + th,
+            x:x + tw,
+        ]
+
+        if patch.shape != template.shape:
+            continue
+
+        normal_score = _phase_recipe_score_at_patch(
+            patch,
+            template,
+            recipe["_method"],
+        )
+
+        robust_score = float(
+            rank_map[cy, cx]
+        )
+
+        def map_value(name):
+            m = maps.get(name)
+            if m is None:
+                return -1.0
+            return float(m[cy, cx])
+
+        candidate = {
+            "name": (
+                "ROI2-phase-forward"
+                if direction > 0
+                else "ROI2-phase-backward"
+            ),
+            "x": int(x),
+            "y": int(y),
+            "score": float(normal_score),
+            "gray_score": float(normal_score),
+            "edge_score": -1.0,
+            "template_scale": float(scale),
+            "template_w": int(tw),
+            "template_h": int(th),
+            "search_x1": int(x0),
+            "search_x2": int(x1),
+            "search_y1": int(y0),
+            "search_y2": int(y1),
+            "coarse_x": int(x),
+            "coarse_y": int(y),
+            "prior_score": float(robust_score),
+            "robust_score": float(robust_score),
+            "robust_raw": map_value("raw_map"),
+            "robust_clahe": map_value("clahe_map"),
+            "robust_gradient": map_value("gradient_map"),
+            "phase_direction": int(direction),
+            "predicted_x": int(predicted_x),
+            "predicted_y": int(predicted_y),
+        }
+
+        candidates.append(candidate)
+
+        if len(candidates) >= int(PHASE_ROI2_TOP_K):
+            break
+
+    return candidates
+
+
+def _phase_find_best_pair_for_r1(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    r1: dict,
+):
+    """
+    Test both one-revolution directions and return the best valid pair.
+    """
+    threshold = get_runtime_threshold(recipe)
+
+    directions = [1]
+    if PHASE_ALLOW_BACKWARD_PAIR:
+        directions.append(-1)
+
+    best = None
+    best_score = -1e9
+
+    for direction in directions:
+        r2_candidates = _phase_local_roi2_candidates(
+            raw,
+            recipe,
+            template_cache,
+            band,
+            r1,
+            direction,
+        )
+
+        for r2 in r2_candidates:
+            r2 = finalize_r_score(
+                raw,
+                r2,
+                template_cache,
+            )
+
+            top, bottom = (
+                (r1, r2)
+                if r1["y"] <= r2["y"]
+                else (r2, r1)
+            )
+
+            geometry_ok, _ = _geometry_status(
+                top,
+                bottom,
+                recipe,
+            )
+
+            if not geometry_ok:
+                continue
+
+            identity_ok, identity_metrics = _pair_identity_status(
+                raw,
+                top,
+                bottom,
+                template_cache,
+                recipe,
+            )
+
+            normal_score_ok = bool(
+                top["score"] >= threshold
+                and bottom["score"] >= threshold
+            )
+
+            if PHASE_REQUIRE_TEMPLATE_IDENTITY:
+                pair_ok = bool(
+                    identity_ok
+                    or normal_score_ok
+                )
+            else:
+                pair_ok = True
+
+            if not pair_ok:
+                continue
+
+            top_robust = float(
+                top.get(
+                    "robust_score",
+                    top.get("prior_score", top["score"]),
+                )
+            )
+            bottom_robust = float(
+                bottom.get(
+                    "robust_score",
+                    bottom.get("prior_score", bottom["score"]),
+                )
+            )
+
+            id1 = float(
+                identity_metrics["top"]["score"]
+            )
+            id2 = float(
+                identity_metrics["bottom"]["score"]
+            )
+
+            predicted_y = int(
+                r2.get(
+                    "predicted_y",
+                    r2["y"],
+                )
+            )
+            predicted_x = int(
+                r2.get(
+                    "predicted_x",
+                    r2["x"],
+                )
+            )
+
+            position_error = (
+                abs(int(r2["y"]) - predicted_y)
+                + abs(int(r2["x"]) - predicted_x)
+            )
+
+            pair_score = (
+                0.20 * float(top["score"])
+                + 0.20 * float(bottom["score"])
+                + 0.20 * top_robust
+                + 0.20 * bottom_robust
+                + 0.10 * id1
+                + 0.10 * id2
+                - float(PHASE_POSITION_PENALTY)
+                * float(position_error)
+            )
+
+            if normal_score_ok:
+                pair_score += 0.05
+
+            if pair_score > best_score:
+                best_score = pair_score
+                best = (
+                    top,
+                    bottom,
+                    identity_metrics,
+                    normal_score_ok,
+                    direction,
+                    pair_score,
+                )
+
+    return best
+
+
+# ============================================================
+# 16C. PHASE-INDEPENDENT ROI1/ROI2 PAIR SEARCH
+# ============================================================
+def _phase_search_band(raw_shape, recipe) -> tuple[int, int]:
+    """
+    X is recipe-guided, but Y is completely phase-independent.
+
+    SIDEWALL1 remains restricted to the left half.  This function deliberately
+    does not use recipe["_r1_top_y"] because tyre rotation at capture start can
+    change on every image.
+    """
+    _, w = raw_shape[:2]
+
+    margin = int(
+        recipe.get(
+            "phase_search_x_margin",
+            max(
+                PHASE_SEARCH_X_MARGIN,
+                int(recipe.get("_fast_r1_x_margin", FAST_R1_X_MARGIN)),
+            ),
+        )
+    )
+
+    left_limit = max(1, w // 2 + 1)
+
+    x0 = int(recipe["_band_x1"]) - margin
+    x1 = int(recipe["_band_x2"]) + margin
+
+    x0 = max(0, min(x0, left_limit - 1))
+    x1 = max(x0 + 1, min(x1, left_limit))
+
+    return int(x0), int(x1)
+
+
+def _phase_candidate_from_approx(
+    raw: np.ndarray,
+    template_data: dict,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    approx_x: int,
+    approx_y: int,
+    recipe: dict,
+    label: str,
+):
+    """
+    Full-resolution brightness-robust refinement for one coarse phase peak.
+    """
+    tw = int(template_data["width"])
+    th = int(template_data["height"])
+
+    rx0 = max(
+        int(x0),
+        int(approx_x) - REFINE_X_PAD,
+    )
+    rx1 = min(
+        int(x1),
+        int(approx_x) + tw + REFINE_X_PAD,
+    )
+
+    ry0 = max(
+        int(y0),
+        int(approx_y) - REFINE_Y_PAD,
+    )
+    ry1 = min(
+        int(y1),
+        int(approx_y) + th + REFINE_Y_PAD,
+    )
+
+    refined = _phase_robust_match_window(
+        raw,
+        template_data,
+        rx0,
+        rx1,
+        ry0,
+        ry1,
+        recipe,
+    )
+
+    if refined is None:
+        return None
+
+    return {
+        "name": label,
+        "x": int(refined["x"]),
+        "y": int(refined["y"]),
+        "score": float(refined["score"]),
+        "gray_score": float(refined["score"]),
+        "edge_score": -1.0,
+        "template_scale": float(template_data["scale"]),
+        "template_w": int(template_data["width"]),
+        "template_h": int(template_data["height"]),
+        "search_x1": int(x0),
+        "search_x2": int(x1),
+        "search_y1": int(y0),
+        "search_y2": int(y1),
+        "coarse_x": int(approx_x),
+        "coarse_y": int(approx_y),
+        # Candidate ranking is brightness/structure robust.
+        "prior_score": float(refined["robust_score"]),
+        "robust_score": float(refined["robust_score"]),
+        "robust_raw": float(refined["robust_raw"]),
+        "robust_clahe": float(refined["robust_clahe"]),
+        "robust_gradient": float(refined["robust_gradient"]),
+    }
+
+
+def _phase_top_candidates_for_scale(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    scale: float,
+):
+    """
+    Search ALL vertical phases using a brightness-robust combined map.
+
+    Unlike the older version, this does not require the matching second
+    occurrence to be below the candidate.  A valid pair may be found either
+    one revolution below OR one revolution above.
+    """
+    h, _ = raw.shape[:2]
+    x0, x1 = band
+
+    data = template_cache.get(float(scale))
+    if data is None:
+        return []
+
+    tw = int(data["width"])
+    th = int(data["height"])
+
+    max_candidate_top = h - th
+
+    if max_candidate_top < 0:
+        return []
+
+    search_y0 = 0
+    search_y1 = h
+
+    roi = raw[
+        search_y0:search_y1,
+        x0:x1,
+    ]
+
+    if (
+        roi.shape[0] < th
+        or roi.shape[1] < tw
+    ):
+        return []
+
+    coarse_w = max(
+        1,
+        int(round(
+            roi.shape[1] * FAST_SEARCH_SCALE
+        )),
+    )
+    coarse_h = max(
+        1,
+        int(round(
+            roi.shape[0] * FAST_SEARCH_SCALE
+        )),
+    )
+
+    coarse_roi = cv2.resize(
+        roi,
+        (coarse_w, coarse_h),
+        interpolation=cv2.INTER_AREA,
+    )
+    coarse_roi = np.ascontiguousarray(
+        coarse_roi
+    )
+
+    tpl_gray = data["coarse_gray"]
+    tpl_clahe = data.get("coarse_clahe")
+    tpl_gradient = data.get(
+        "coarse_gradient"
+    )
+
+    cth, ctw = tpl_gray.shape[:2]
+
+    if (
+        coarse_roi.shape[0] < cth
+        or coarse_roi.shape[1] < ctw
+    ):
+        return []
+
+    rank_map, component_maps = _phase_combined_rank_map(
+        coarse_roi,
+        tpl_gray,
+        template_clahe=tpl_clahe,
+        template_gradient=tpl_gradient,
+    )
+
+    if rank_map is None or rank_map.size == 0:
+        return []
+
+    flat_indices = _phase_peak_indices(
+        rank_map,
+        PHASE_RAW_PEAK_POOL,
+    )
+
+    result_w = int(
+        rank_map.shape[1]
+    )
+
+    nms_y = max(
+        int(PHASE_NMS_Y_MIN),
+        int(th),
+    )
+    nms_x = max(
+        int(PHASE_NMS_X_MIN),
+        int(tw // 3),
+    )
+
+    selected_approx = []
+    candidates = []
+
+    for flat_index in flat_indices:
+        cy = int(
+            flat_index // result_w
+        )
+        cx = int(
+            flat_index % result_w
+        )
+
+        approx_x = int(
+            round(
+                x0
+                + cx / FAST_SEARCH_SCALE
+            )
+        )
+        approx_y = int(
+            round(
+                search_y0
+                + cy / FAST_SEARCH_SCALE
+            )
+        )
+
+        if (
+            approx_y < 0
+            or approx_y > max_candidate_top
+        ):
+            continue
+
+        duplicate = False
+
+        for old_x, old_y in selected_approx:
+            if (
+                abs(approx_y - old_y) < nms_y
+                and abs(approx_x - old_x) < nms_x
+            ):
+                duplicate = True
+                break
+
+        if duplicate:
+            continue
+
+        candidate = _phase_candidate_from_approx(
+            raw,
+            data,
+            x0,
+            x1,
+            search_y0,
+            search_y1,
+            approx_x,
+            approx_y,
+            recipe,
+            label="ROI1-phase-robust",
+        )
+
+        if candidate is None:
+            continue
+
+        final_duplicate = False
+
+        for old in candidates:
+            if (
+                abs(candidate["y"] - old["y"]) < nms_y
+                and abs(candidate["x"] - old["x"]) < nms_x
+            ):
+                final_duplicate = True
+                break
+
+        if final_duplicate:
+            continue
+
+        # Keep the coarse combined score as an additional diagnostic/rank term.
+        candidate["coarse_robust_score"] = float(
+            rank_map[cy, cx]
+        )
+
+        selected_approx.append(
+            (approx_x, approx_y)
+        )
+        candidates.append(candidate)
+
+        if (
+            len(candidates)
+            >= int(PHASE_TOP_K_CANDIDATES)
+        ):
+            break
+
+    candidates.sort(
+        key=lambda c: (
+            c.get("robust_score", -1.0),
+            c.get("score", -1.0),
+        ),
+        reverse=True,
+    )
+
+    return candidates
+
+
+def detect_phase_independent_pair(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+):
+    """
+    Find the taught ROI pair independent of tyre start rotation and brightness.
+
+    ROI1 candidate generation:
+      raw + CLAHE + gradient combined ranking across the entire valid height.
+
+    ROI2:
+      search near +/- exactly one revolution,
+      keep several local peaks,
+      verify template identity + recipe geometry.
+
+    Absolute taught ROI1 Y is never used for this normal production path.
+    """
+    band = _phase_search_band(
+        raw.shape,
+        recipe,
+    )
+
+    scales = [
+        float(PRIMARY_TEMPLATE_SCALE)
+    ]
+
+    if (
+        PHASE_TRY_FALLBACK_SCALES
+        and TRY_FALLBACK_SCALES
+    ):
+        for s in TEMPLATE_SCALES:
+            s = float(s)
+
+            if all(
+                abs(s - existing) > 1e-9
+                for existing in scales
+            ):
+                scales.append(s)
+
+    threshold = get_runtime_threshold(
+        recipe
+    )
+
+    best_pair = None
+    best_pair_score = -1e9
+
+    for scale in scales:
+        r1_candidates = _phase_top_candidates_for_scale(
+            raw,
+            recipe,
+            template_cache,
+            band,
+            scale,
+        )
+
+        if VERBOSE_CANDIDATES:
+            print(
+                f"[PHASE ROBUST] "
+                f"scale={scale:.2f} "
+                f"ROI1 candidates="
+                f"{len(r1_candidates)}"
+            )
+
+        for r1 in r1_candidates:
+            r1 = finalize_r_score(
+                raw,
+                r1,
+                template_cache,
+            )
+
+            r1_identity_ok, r1_identity = _candidate_identity_status(
+                raw,
+                r1,
+                template_cache,
+                recipe,
+            )
+
+            # A candidate can survive through either normal recipe appearance
+            # or robust template identity.
+            r1_usable = bool(
+                r1["score"] >= threshold
+                or r1_identity_ok
+            )
+
+            if not r1_usable:
+                continue
+
+            pair_result = _phase_find_best_pair_for_r1(
+                raw,
+                recipe,
+                template_cache,
+                band,
+                r1,
+            )
+
+            if pair_result is None:
+                continue
+
+            (
+                top,
+                bottom,
+                identity_metrics,
+                normal_score_ok,
+                direction,
+                pair_score,
+            ) = pair_result
+
+            # Include ROI1 robust ranking evidence as a small tie-breaker.
+            pair_score = float(pair_score) + (
+                0.05
+                * float(
+                    r1.get(
+                        "robust_score",
+                        r1["score"],
+                    )
+                )
+            )
+
+            if pair_score > best_pair_score:
+                best_pair_score = pair_score
+                best_pair = (
+                    top,
+                    bottom,
+                    scale,
+                    direction,
+                    pair_score,
+                )
+
+        # Stop after primary scale only when a genuinely strong pair has
+        # already been found.  Otherwise existing fallback scales remain.
+        if (
+            best_pair is not None
+            and abs(
+                scale
+                - PRIMARY_TEMPLATE_SCALE
+            ) < 1e-9
+        ):
+            top, bottom, _, _, _ = best_pair
+
+            top_id_ok, _ = _candidate_identity_status(
+                raw,
+                top,
+                template_cache,
+                recipe,
+            )
+            bottom_id_ok, _ = _candidate_identity_status(
+                raw,
+                bottom,
+                template_cache,
+                recipe,
+            )
+
+            if (
+                top["score"] >= threshold
+                and bottom["score"] >= threshold
+                and top_id_ok
+                and bottom_id_ok
+            ):
+                break
+
+    if best_pair is None:
+        return (
+            None,
+            None,
+            "phase_robust_search_failed",
+            "phase_robust_search_failed",
+        )
+
+    (
+        top,
+        bottom,
+        scale,
+        direction,
+        _,
+    ) = best_pair
+
+    direction_name = (
+        "forward"
+        if direction > 0
+        else "backward"
+    )
+
+    return (
+        top,
+        bottom,
+        f"phase_robust_full_height_scale_{scale:.2f}",
+        f"phase_robust_one_rev_{direction_name}",
+    )
+
+
+# ============================================================
+# FAST DIRECT ROI2 JUMP
+# ============================================================
+def _fast_jump_roi2(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    r1: dict,
+):
+    """
+    Recipe-driven fast ROI2 search.
+
+    Runtime prediction:
+        predicted_y = detected ROI1 Y + recipe one_rev_height
+        predicted_x = detected ROI1 X + taught ROI1->ROI2 X shift
+
+    This is important for multi-SKU operation because ROI2 does not have to sit
+    at exactly the same absolute X position as ROI1.
+    """
+    h, _ = raw.shape[:2]
+    band_x0, band_x1 = band
+
+    scale = float(r1["template_scale"])
+    data = template_cache.get(scale)
+    if data is None:
+        return None
+
+    tw = int(data["width"])
+    th = int(data["height"])
+
+    predicted_y = int(r1["y"]) + int(recipe["_one_rev_height"])
+    expected_dx = int(recipe.get("_expected_roi_dx", 0))
+    predicted_x = int(r1["x"]) + expected_dx
+
+    x_pad = int(
+        recipe.get("_fast_r2_x_pad", FAST_R2_JUMP_X_PAD)
+    )
+    y_margin = int(
+        recipe.get("_fast_r2_y_margin", FAST_R2_JUMP_Y_MARGIN)
+    )
+
+    x0 = max(
+        int(band_x0),
+        predicted_x - x_pad,
+    )
+    x1 = min(
+        int(band_x1),
+        predicted_x + tw + x_pad,
+    )
+
+    y0 = max(
+        int(r1["y"]) + 1,
+        predicted_y - y_margin,
+    )
+    y1 = min(
+        h,
+        predicted_y + th + y_margin,
+    )
+
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    matched = match_fullres_window(
+        raw,
+        data,
+        x0,
+        x1,
+        y0,
+        y1,
+        recipe["_method"],
+    )
+
+    if matched is None:
+        return None
+
+    candidate = {
+        "name": "ROI2-fast-jump",
+        "x": int(matched["x"]),
+        "y": int(matched["y"]),
+        "score": float(matched["score"]),
+        "gray_score": float(matched["score"]),
+        "edge_score": -1.0,
+        "template_scale": scale,
+        "template_w": tw,
+        "template_h": th,
+        "search_x1": int(x0),
+        "search_x2": int(x1),
+        "search_y1": int(y0),
+        "search_y2": int(y1),
+        "coarse_x": None,
+        "coarse_y": None,
+    }
+
+    expected_center_x = predicted_x + tw // 2
+    dx = abs(
+        candidate["x"]
+        + candidate["template_w"] // 2
+        - expected_center_x
+    )
+    dy = abs(candidate["y"] - predicted_y)
+
+    candidate["prior_score"] = candidate["score"] - (
+        0.00005 * dx + 0.000003 * dy
+    )
+
+    return candidate
+
+
+# ============================================================
+# 16A. FAST ROI1 - RECIPE LOCATION ONLY
+# ============================================================
+def _fast_detect_roi1_recipe_only(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    fast_band: tuple[int, int],
+):
+    """
+    Fastest normal ROI1 path:
+      - taught recipe X band only
+      - small taught Y window only
+      - primary template scale only
+      - coarse locate + full-resolution local refinement
+
+    No tyre boundary calculation.
+    No whole-side search.
+    No scale loop.
+    """
+    h = raw.shape[0]
+    x0, x1 = fast_band
+
+    margin = int(
+        recipe.get("_fast_r1_y_margin", FAST_R1_Y_MARGIN)
+    )
+
+    y0 = max(0, int(recipe["_r1_top_y"]) - margin)
+    y1 = min(h, int(recipe["_r1_top_y"]) + margin + 1)
+
+    candidate = search_best_r_fast(
+        raw,
+        template_cache,
+        x0,
+        x1,
+        y0,
+        y1,
+        recipe,
+        expected_x=recipe["_expected_x"],
+        expected_y=recipe["_r1_top_y"],
+        label="ROI1-ultrafast-recipe",
+        preferred_scale=PRIMARY_TEMPLATE_SCALE,
+        allow_fallback_scales=False,
+    )
+
+    return candidate
+
+
+# ============================================================
+# 17. ROI1 DETECTION - SIDEWALL1 LEFT-SIDE SEARCH
+# ============================================================
+def detect_r1(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    side_band: tuple[int, int] | None = None,
+):
+    """
+    FAST SIDEWALL1 ROI1 search.
+
+    Normal production path:
+        - recipe X band only
+        - recipe Y anchor only
+        - primary template scale only
+        - return the candidate immediately, even if score is below recipe
+          threshold, as long as it clears FAST_MIN_CANDIDATE_SCORE.
+
+    Why this is safe for your crop flow:
+        ROI2 is then checked at exactly one revolution away, and final geometry
+        validation still checks X distance + revolution gap.
+
+    Slow multi-scale/full-side search is used only if this fast anchor fails.
+    """
+    x0, x1 = band
+
+    if side_band is None:
+        side_band = band
+    sx0, sx1 = side_band
+
+    h = raw.shape[0]
+    threshold = get_runtime_threshold(recipe)
+
+    # ------------------------------------------------------------
+    # FAST PATH: taught recipe location, PRIMARY SCALE ONLY.
+    # ------------------------------------------------------------
+    fast_margin = max(
+        200,
+        int(recipe.get("fast_r1_y_margin", FAST_R1_Y_MARGIN)),
+    )
+
+    fast_y0 = max(
+        0,
+        int(recipe["_r1_top_y"]) - fast_margin,
+    )
+    fast_y1 = min(
+        h,
+        int(recipe["_r1_top_y"]) + fast_margin + 1,
+    )
+
+    r1_fast = search_best_r_fast(
+        raw,
+        template_cache,
+        x0,
+        x1,
+        fast_y0,
+        fast_y1,
+        recipe,
+        expected_x=recipe["_expected_x"],
+        expected_y=recipe["_r1_top_y"],
+        label="ROI1-fast-recipe-anchor",
+        preferred_scale=PRIMARY_TEMPLATE_SCALE,
+        allow_fallback_scales=False,
+    )
+
+    if r1_fast is not None:
+        # Do not spend time on scale/full-side fallback if this is already a
+        # usable candidate. Geometry with ROI2 will be the second confirmation.
+        r1_identity_ok, _ = _candidate_identity_status(
+            raw,
+            r1_fast,
+            template_cache,
+            recipe,
+        )
+
+        if (
+            r1_fast["score"] >= threshold
+            or (
+                FAST_GEOMETRY_FIRST
+                and r1_fast["score"] >= FAST_MIN_CANDIDATE_SCORE
+                and r1_identity_ok
+            )
+        ):
+            return r1_fast, "fast_recipe_anchor_primary_scale"
+
+    if not ENABLE_SLOW_FALLBACK:
+        return (
+            r1_fast,
+            "fast_recipe_anchor_weak"
+            if r1_fast is not None
+            else "failed",
+        )
+
+    # ------------------------------------------------------------
+    # SAFETY FALLBACK 1:
+    # original wider recipe window + scales.
+    # ------------------------------------------------------------
+    primary_y0 = max(
+        0,
+        recipe["_r1_top_y"] - R1_PRIMARY_Y_MARGIN,
+    )
+    primary_y1 = min(
+        h,
+        recipe["_r1_top_y"] + R1_PRIMARY_Y_MARGIN + 1,
+    )
+
+    r1 = search_best_r_fast(
+        raw,
+        template_cache,
+        x0,
+        x1,
+        primary_y0,
+        primary_y1,
+        recipe,
+        expected_x=recipe["_expected_x"],
+        expected_y=recipe["_r1_top_y"],
+        label="ROI1-left-recipe-band-fallback",
+        preferred_scale=PRIMARY_TEMPLATE_SCALE,
+        allow_fallback_scales=True,
+    )
+
+    if r1 is not None and r1["score"] >= threshold:
+        return r1, "left_recipe_band_fallback"
+
+    # ------------------------------------------------------------
+    # SAFETY FALLBACK 2:
+    # whole LEFT side at anchor Y.
+    # ------------------------------------------------------------
+    r1_side = None
+
+    if (sx0, sx1) != (x0, x1):
+        r1_side = search_best_r_fast(
+            raw,
+            template_cache,
+            sx0,
+            sx1,
+            primary_y0,
+            primary_y1,
+            recipe,
+            expected_x=recipe["_expected_x"],
+            expected_y=recipe["_r1_top_y"],
+            label="ROI1-left-full-side-fallback",
+            preferred_scale=PRIMARY_TEMPLATE_SCALE,
+            allow_fallback_scales=True,
+        )
+
+        if r1_side is not None and r1_side["score"] >= threshold:
+            return r1_side, "left_full_side_anchor_fallback"
+
+    # ------------------------------------------------------------
+    # SAFETY FALLBACK 3:
+    # first revolution on LEFT side.
+    # ------------------------------------------------------------
+    template_h = template_cache[PRIMARY_TEMPLATE_SCALE]["height"]
+
+    first_rev_start = max(1, template_h)
+    first_rev_end = min(
+        h,
+        first_rev_start
+        + recipe["_one_rev_height"]
+        + template_h,
+    )
+
+    r1_fb = search_best_r_fast(
+        raw,
+        template_cache,
+        sx0,
+        sx1,
+        first_rev_start,
+        first_rev_end,
+        recipe,
+        expected_x=recipe["_expected_x"],
+        expected_y=recipe["_r1_top_y"],
+        label="ROI1-left-first-revolution-fallback",
+        preferred_scale=PRIMARY_TEMPLATE_SCALE,
+        allow_fallback_scales=True,
+    )
+
+    candidates = [
+        c
+        for c in (r1_fast, r1, r1_side, r1_fb)
+        if c is not None
+    ]
+
+    if not candidates:
+        return None, "failed"
+
+    best = max(
+        candidates,
+        key=lambda c: c["score"],
+    )
+
+    if best is r1_fb:
+        return best, "left_first_revolution_weak"
+    if best is r1_side:
+        return best, "left_full_side_weak"
+    if best is r1:
+        return best, "left_recipe_band_weak"
+    return best, "fast_recipe_anchor_weak"
+
+
+# ============================================================
+# 18. R2 DETECTION
+# ============================================================
+def detect_r2(
+    raw: np.ndarray,
+    recipe: dict,
+    template_cache: dict,
+    band: tuple[int, int],
+    r1: dict,
+):
+    """
+    FAST ROI2 logic.
+
+    First:
+        jump to ROI1_Y + one_rev_height
+        search a tiny local full-resolution window
+        use the SAME scale as ROI1
+
+    If that local candidate is usable, return immediately.
+
+    The old +/-900px multi-scale search and broad 0.5..1.5 revolution fallback
+    run only when the direct jump candidate is missing/very weak.
+    """
+    h, _ = raw.shape[:2]
+    x0, x1 = band
+    threshold = get_runtime_threshold(recipe)
+
+    # ------------------------------------------------------------
+    # FAST PATH: direct jump to second ROI.
+    # ------------------------------------------------------------
+    r2_fast = _fast_jump_roi2(
+        raw,
+        recipe,
+        template_cache,
+        band,
+        r1,
+    )
+
+    if r2_fast is not None:
+        r2_identity_ok, _ = _candidate_identity_status(
+            raw,
+            r2_fast,
+            template_cache,
+            recipe,
+        )
+
+        if (
+            r2_fast["score"] >= threshold
+            or (
+                FAST_GEOMETRY_FIRST
+                and r2_fast["score"] >= FAST_MIN_CANDIDATE_SCORE
+                and r2_identity_ok
+            )
+        ):
+            return r2_fast, "fast_direct_recipe_jump"
+
+    if not ENABLE_SLOW_FALLBACK:
+        return (
+            r2_fast,
+            "fast_direct_jump_weak"
+            if r2_fast is not None
+            else "failed",
+        )
+
+    # ------------------------------------------------------------
+    # OLD PREDICTED FALLBACK:
+    # +/-900px and multi-scale only when direct jump did not work.
+    # ------------------------------------------------------------
+    tw = r1["template_w"]
+
+    expected_dx = int(recipe.get("_expected_roi_dx", 0))
+    predicted_x = int(r1["x"]) + expected_dx
+
+    x_left = max(
+        x0,
+        predicted_x - R2_X_PAD,
+    )
+    x_right = min(
+        x1,
+        predicted_x + tw + R2_X_PAD,
+    )
+
+    predicted_y = (
+        r1["y"]
+        + recipe["_one_rev_height"]
+    )
+
+    y0 = max(
+        r1["y"] + 1,
+        predicted_y - R2_PRIMARY_Y_MARGIN,
+    )
+    y1 = min(
+        h,
+        predicted_y + R2_PRIMARY_Y_MARGIN + 1,
+    )
+
+    r2, r2_scaled = _search_r2_predicted_reuse(
+        raw,
+        template_cache,
+        x_left,
+        x_right,
+        y0,
+        y1,
+        recipe,
+        expected_x=predicted_x + tw // 2,
+        expected_y=predicted_y,
+        preferred_scale=r1["template_scale"],
+    )
+
+    if r2 is not None:
+        r2_identity_ok, _ = _candidate_identity_status(
+            raw,
+            r2,
+            template_cache,
+            recipe,
+        )
+
+        if (
+            r2["score"] >= threshold
+            or (
+                FAST_GEOMETRY_FIRST
+                and r2["score"] >= FAST_MIN_CANDIDATE_SCORE
+                and r2_identity_ok
+            )
+        ):
+            return r2, "predicted_coarse_to_fine_fallback"
+
+    if r2_scaled is not None:
+        r2_scaled_identity_ok, _ = _candidate_identity_status(
+            raw,
+            r2_scaled,
+            template_cache,
+            recipe,
+        )
+
+        if (
+            r2_scaled["score"] >= threshold
+            or (
+                FAST_GEOMETRY_FIRST
+                and r2_scaled["score"] >= FAST_MIN_CANDIDATE_SCORE
+                and r2_scaled_identity_ok
+            )
+        ):
+            return r2_scaled, "predicted_scaled_fallback"
+
+    # ------------------------------------------------------------
+    # LAST-RESORT broad geometry fallback.
+    # This should be rare in normal production.
+    # ------------------------------------------------------------
+    fallback_y0 = max(
+        r1["y"]
+        + int(
+            recipe["_one_rev_height"]
+            * R2_FALLBACK_MIN_GAP_RATIO
+        ),
+        r1["y"] + 1,
+    )
+
+    fallback_y1 = min(
+        h,
+        r1["y"]
+        + int(
+            recipe["_one_rev_height"]
+            * R2_FALLBACK_MAX_GAP_RATIO
+        ),
+    )
+
+    r2_fb = search_best_r_fast(
+        raw,
+        template_cache,
+        x_left,
+        x_right,
+        fallback_y0,
+        fallback_y1,
+        recipe,
+        expected_x=predicted_x + tw // 2,
+        expected_y=predicted_y,
+        label="ROI2-last-resort-fallback",
+        preferred_scale=r1["template_scale"],
+        allow_fallback_scales=True,
+    )
+
+    candidates = [
+        c
+        for c in (
+            r2_fast,
+            r2,
+            r2_scaled,
+            r2_fb,
+        )
+        if c is not None
+    ]
+
+    if not candidates:
+        return None, "failed"
+
+    best = max(
+        candidates,
+        key=lambda c: c["score"],
+    )
+
+    if best is r2_fb:
+        return best, "last_resort_geometry_fallback"
+    if best is r2_scaled:
+        return best, "predicted_scaled_weak"
+    if best is r2:
+        return best, "predicted_weak"
+    return best, "fast_direct_jump_weak"
+
+
+# ============================================================
+# 19. PAIR VALIDATION
+# ============================================================
+def validate_pair(top: dict, bottom: dict, recipe: dict):
+    if top["y"] >= bottom["y"]:
+        return False, "ROI1/ROI2 ordering invalid."
+
+    measured_dx = int(bottom["x"]) - int(top["x"])
+    expected_dx = int(recipe.get("_expected_roi_dx", 0))
+    x_error = abs(measured_dx - expected_dx)
+    x_tolerance = int(
+        recipe.get("_pair_x_tolerance", MAX_PAIR_X_DISTANCE)
+    )
+
+    gap = int(bottom["y"]) - int(top["y"])
+
+    if x_error > x_tolerance:
+        return False, (
+            f"ROI X-shift mismatch: measured_dx={measured_dx}px, "
+            f"recipe_dx={expected_dx}px, tolerance={x_tolerance}px."
+        )
+
+    expected_gap = int(recipe["_one_rev_height"])
+    tolerance = max(
+        REV_DISTANCE_TOLERANCE_MIN,
+        int(round(expected_gap * REV_DISTANCE_TOLERANCE_RATIO)),
+    )
+
+    if abs(gap - expected_gap) > tolerance:
+        return False, (
+            f"Revolution gap mismatch: measured={gap}px, "
+            f"recipe={expected_gap}px, tolerance={tolerance}px."
+        )
+
+    threshold = get_runtime_threshold(recipe)
+    if top["score"] < threshold:
+        return False, (
+            f"TOP ROI score too low: {top['score']:.4f}; "
+            f"required={threshold:.4f}."
+        )
+    if bottom["score"] < threshold:
+        return False, (
+            f"BOTTOM ROI score too low: {bottom['score']:.4f}; "
+            f"required={threshold:.4f}."
+        )
+
+    if USE_FINAL_EDGE_CHECK:
+        if top["edge_score"] >= 0 and top["edge_score"] < FINAL_EDGE_MIN:
+            return False, (
+                f"TOP ROI edge verification too low: "
+                f"{top['edge_score']:.4f}."
+            )
+        if bottom["edge_score"] >= 0 and bottom["edge_score"] < FINAL_EDGE_MIN:
+            return False, (
+                f"BOTTOM ROI edge verification too low: "
+                f"{bottom['edge_score']:.4f}."
+            )
+
+    return True, "OK"
+
+
+
+
+# ============================================================
+# SLICED FROM sidewall1_new_2.py : SECTION 22 geometry + debug helpers
+# ============================================================
+
+def _geometry_status(top: dict | None, bottom: dict | None, recipe: dict):
+    """
+    Validate pair geometry using the geometry taught for THIS SKU/ROI.
+
+    The actual crop function is unchanged; this only decides whether the
+    detected pair is geometrically consistent with the recipe.
+    """
+    if top is None or bottom is None:
+        return False, "ROI1/ROI2 pair incomplete"
+
+    if top["y"] >= bottom["y"]:
+        return False, "ROI1/ROI2 ordering invalid"
+
+    measured_dx = int(bottom["x"]) - int(top["x"])
+    expected_dx = int(recipe.get("_expected_roi_dx", 0))
+    x_error = abs(measured_dx - expected_dx)
+    x_tolerance = int(
+        recipe.get("_pair_x_tolerance", MAX_PAIR_X_DISTANCE)
+    )
+
+    if x_error > x_tolerance:
+        return False, (
+            f"ROI X-shift mismatch: measured_dx={measured_dx}px, "
+            f"recipe_dx={expected_dx}px, tolerance={x_tolerance}px"
+        )
+
+    expected_gap = int(recipe["_one_rev_height"])
+    gap = int(bottom["y"] - top["y"])
+    tolerance = max(
+        REV_DISTANCE_TOLERANCE_MIN,
+        int(round(expected_gap * REV_DISTANCE_TOLERANCE_RATIO)),
+    )
+
+    if abs(gap - expected_gap) > tolerance:
+        return False, (
+            f"Revolution gap mismatch: measured={gap}px, "
+            f"recipe={expected_gap}px, tolerance={tolerance}px"
+        )
+
+    return True, (
+        f"geometry OK: measured_dx={measured_dx}px, "
+        f"recipe_dx={expected_dx}px, gap={gap}px, "
+        f"expected_gap={expected_gap}px"
+    )
+
+
+
+def _debug_base(raw: np.ndarray):
+    """Return a scrollable annotated-view base while preserving the whole height."""
+    max_width = max(200, int(DEBUG_MAX_WIDTH))
+    scale = min(1.0, max_width / raw.shape[1])
+    if scale < 1.0:
+        dbg = cv2.resize(
+            raw,
+            (max(1, int(round(raw.shape[1] * scale))),
+             max(1, int(round(raw.shape[0] * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        dbg = raw.copy()
+
+    dbg = cv2.cvtColor(dbg, cv2.COLOR_GRAY2BGR)
+    return dbg, dbg.shape[1] / raw.shape[1], dbg.shape[0] / raw.shape[0]
+
+
+def _put_debug_text(img, text, x, y, color=(255, 255, 255), scale=0.62, thickness=2):
+    x = max(0, min(int(x), max(0, img.shape[1] - 2)))
+    y = max(18, min(int(y), max(18, img.shape[0] - 4)))
+    cv2.putText(
+        img,
+        str(text),
+        (x, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        float(scale),
+        color,
+        int(thickness),
+        cv2.LINE_AA,
+    )
+
+
+
+def create_detection_debug(
+    raw: np.ndarray,
+    boundary: dict,
+    recipe_band: tuple[int, int],
+    side_band: tuple[int, int],
+    recipe: dict,
+    r1: dict | None = None,
+    r2: dict | None = None,
+    roi: tuple[int, int, int, int] | None = None,
+    status: str = "",
+    process_success: bool = False,
+    detection_passed: bool = False,
+):
+    """
+    Create an annotated verification image using the COMPLETE RAW image.
+
+    Sidewall2 verification:
+      1) Keep the original background visible. Do NOT crop the debug image to tyre only.
+      2) Mark the detected LEFT and RIGHT tyre edges vertically over the full image height.
+      3) Mark the exact taught ROI-region boundaries (recipe band_cols) vertically
+         over the complete image/tyre height.
+      4) Keep Sidewall2/search guides and ROI1/ROI2 candidate boxes.
+      5) Report crop success and R-template score status separately.
+
+    IMPORTANT:
+      - This function changes ONLY the verification/debug image.
+      - The actual production crop logic is unchanged.
+    """
+    h, w = raw.shape[:2]
+    threshold = get_runtime_threshold(recipe)
+
+    # --------------------------------------------------------
+    # COMPLETE RAW IMAGE - KEEP BACKGROUND
+    # --------------------------------------------------------
+    # Do not remove the left/right background. _debug_base() only downsizes the
+    # image for visualization; all marked X/Y positions still come from the
+    # ORIGINAL raw-image coordinates.
+    dbg, sx, sy = _debug_base(raw)
+
+    def map_x(raw_x: int) -> int:
+        xx = int(round(int(raw_x) * sx))
+        return max(0, min(xx, dbg.shape[1] - 1))
+
+    def map_y(raw_y: int) -> int:
+        yy = int(round(int(raw_y) * sy))
+        return max(0, min(yy, dbg.shape[0] - 1))
+
+    # --------------------------------------------------------
+    # TYRE EDGES + SIDEWALL GEOMETRY
+    # --------------------------------------------------------
+    # RED = actual detected tyre edges. Background remains visible outside them.
+    tyre_left_x = int(boundary["left_edge"])
+    tyre_right_x = int(boundary["right_edge"])
+
+    for xx, label in [
+        (tyre_left_x, "TYRE LEFT EDGE"),
+        (tyre_right_x, "TYRE RIGHT EDGE"),
+    ]:
+        x = map_x(xx)
+        cv2.line(dbg, (x, 0), (x, dbg.shape[0] - 1), (0, 0, 255), 3)
+
+    # Other horizontal-position guides:
+    # YELLOW = image/tyre midpoint
+    # CYAN   = complete Sidewall2 right-side search limits
+    # ORANGE/BLUE = expanded recipe search limits
+    for xx, color, thickness in [
+        (boundary["mid"], (0, 255, 255), 1),
+        (side_band[0], (255, 255, 0), 1),
+        (side_band[1] - 1, (255, 255, 0), 1),
+        (recipe_band[0], (255, 180, 0), 1),
+        (recipe_band[1] - 1, (255, 180, 0), 1),
+    ]:
+        if 0 <= int(xx) < w:
+            x = map_x(xx)
+            cv2.line(dbg, (x, 0), (x, dbg.shape[0] - 1), color, thickness)
+
+    # --------------------------------------------------------
+    # EXACT R REGION - FULL HEIGHT
+    # --------------------------------------------------------
+    # Use the raw recipe band_cols, NOT the expanded EXTRA_X_MARGIN search band.
+    exact_r_x0 = int(recipe.get("_band_x1", recipe_band[0]))
+    exact_r_x1 = int(recipe.get("_band_x2", recipe_band[1]))
+    exact_r_x0 = max(0, min(exact_r_x0, w - 1))
+    exact_r_x1 = max(exact_r_x0 + 1, min(exact_r_x1, w))
+
+    if MARK_EXACT_R_REGION and exact_r_x1 > exact_r_x0:
+        rx0 = map_x(exact_r_x0)
+        rx1 = map_x(exact_r_x1 - 1)
+
+        # Keep the same light green ROI-region marking as before.
+        if rx1 > rx0:
+            overlay = dbg.copy()
+            cv2.rectangle(
+                overlay,
+                (rx0, 0),
+                (rx1, dbg.shape[0] - 1),
+                (0, 255, 0),
+                -1,
+            )
+            alpha = float(max(0.0, min(R_REGION_SHADE_ALPHA, 0.35)))
+            dbg = cv2.addWeighted(overlay, alpha, dbg, 1.0 - alpha, 0)
+
+        # Exact R region boundaries continue vertically for the complete image/tyre.
+        cv2.line(dbg, (rx0, 0), (rx0, dbg.shape[0] - 1), (0, 255, 0), 3)
+        cv2.line(dbg, (rx1, 0), (rx1, dbg.shape[0] - 1), (0, 255, 0), 3)
+
+    # --------------------------------------------------------
+    # RECIPE ROI1/ROI2 REFERENCE ROWS
+    # --------------------------------------------------------
+    for yy, label in [
+        (recipe["_r1_top_y"], "RECIPE ROI1 Y"),
+        (recipe["_r2_top_y"], "RECIPE ROI2 Y"),
+    ]:
+        if 0 <= int(yy) < h:
+            y = map_y(yy)
+            cv2.line(dbg, (0, y), (dbg.shape[1] - 1, y), (255, 0, 255), 1)
+            _put_debug_text(dbg, label, 6, y - 4, (255, 0, 255), 0.42, 1)
+
+    # --------------------------------------------------------
+    # R1 / R2 CANDIDATES
+    # --------------------------------------------------------
+    for candidate, label in [(r1, "R1"), (r2, "R2")]:
+        if candidate is None:
+            continue
+
+        score = float(candidate.get("score", -1.0))
+        # Green = score passes recipe threshold.
+        # Orange = candidate used for crop geometry but template score is low.
+        color = (0, 255, 0) if score >= threshold else (0, 165, 255)
+
+        raw_x = int(candidate["x"])
+        raw_y = int(candidate["y"])
+        x = map_x(raw_x)
+        y = map_y(raw_y)
+        ww = max(4, int(round(candidate["template_w"] * sx)))
+        hh = max(4, int(round(candidate["template_h"] * sy)))
+
+        cv2.rectangle(
+            dbg,
+            (x, y),
+            (
+                min(dbg.shape[1] - 1, x + ww),
+                min(dbg.shape[0] - 1, y + hh),
+            ),
+            color,
+            3,
+        )
+        _put_debug_text(
+            dbg,
+            f"{label} {score:.3f} raw=({raw_x},{raw_y})",
+            x,
+            y - 6,
+            color,
+            0.48,
+            2,
+        )
+
+    # --------------------------------------------------------
+    # R1 + ONE REVOLUTION PREDICTION
+    # --------------------------------------------------------
+    if r1 is not None:
+        pred_y = int(r1["y"] + recipe["_one_rev_height"])
+        if 0 <= pred_y < h:
+            py = map_y(pred_y)
+            cv2.line(
+                dbg,
+                (0, py),
+                (dbg.shape[1] - 1, py),
+                (255, 255, 255),
+                1,
+            )
+            _put_debug_text(
+                dbg,
+                "R1 + ONE REV",
+                6,
+                py - 4,
+                (255, 255, 255),
+                0.42,
+                1,
+            )
+
+    # --------------------------------------------------------
+    # ACTUAL CROP TOP/BOTTOM
+    # --------------------------------------------------------
+    # The production crop is full width. On this full-raw debug image show its
+    # top and bottom rows across the full image width.
+    if roi is not None:
+        _, crop_y, _, crop_h = roi
+        y0 = map_y(crop_y)
+        y1 = map_y(crop_y + crop_h)
+        crop_color = (255, 0, 0) if process_success else (255, 0, 255)
+        cv2.line(dbg, (0, y0), (dbg.shape[1] - 1, y0), crop_color, 3)
+        cv2.line(dbg, (0, y1), (dbg.shape[1] - 1, y1), crop_color, 3)
+
+    # --------------------------------------------------------
+    # HEADER
+    # --------------------------------------------------------
+    header_h = min(170, dbg.shape[0])
+    cv2.rectangle(
+        dbg,
+        (0, 0),
+        (dbg.shape[1] - 1, header_h - 1),
+        (0, 0, 0),
+        -1,
+    )
+
+    if process_success and detection_passed:
+        state = "SUCCESS - CROP OK / ROI MATCH PASS"
+        state_color = (0, 255, 0)
+    elif process_success:
+        state = "SUCCESS - CROP OK / ROI MATCH LOW SCORE"
+        state_color = (0, 255, 255)
+    else:
+        state = "FAILED - CROP NOT AVAILABLE"
+        state_color = (0, 0, 255)
+
+    _put_debug_text(dbg, state, 12, 28, state_color, 0.67, 2)
+    _put_debug_text(
+        dbg,
+        f"RAW IMAGE KEPT  TYRE EDGE={tyre_left_x}..{tyre_right_x}  "
+        f"ROI REGION={exact_r_x0}..{exact_r_x1}  Threshold={threshold:.3f}",
+        12,
+        57,
+        (255, 255, 255),
+        0.46,
+        1,
+    )
+    _put_debug_text(
+        dbg,
+        "RED=tyre edges  GREEN=exact ROI region  YELLOW/CYAN=sidewall/search guides  "
+        "ORANGE box=low-score R candidate",
+        12,
+        84,
+        (255, 255, 255),
+        0.43,
+        1,
+    )
+
+    if r1 is not None and r2 is not None:
+        gap = int(r2["y"] - r1["y"])
+        xdiff = abs(int(r2["x"]) - int(r1["x"]))
+        _put_debug_text(
+            dbg,
+            f"R1={r1['score']:.3f}@({r1['x']},{r1['y']})  "
+            f"R2={r2['score']:.3f}@({r2['x']},{r2['y']})  "
+            f"gap={gap}  xdiff={xdiff}",
+            12,
+            112,
+            (255, 255, 255),
+            0.45,
+            1,
+        )
+
+    _put_debug_text(dbg, status[:150], 12, 142, state_color, 0.43, 1)
+
+    return dbg
+
+
+
+
+# ============================================================
+# PUBLIC API  (added on top of the sliced sidewall1_new_2.py code)
+# ============================================================
+def load_recipe(source) -> dict:
+    """
+    Load + normalise a recipe.
+
+    `source` may be a path to a recipe JSON, or an already-loaded dict.
+    The returned dict has all the internal ``_*`` fields the detector needs.
+    Already-normalised dicts are returned as-is.
+    """
+    if isinstance(source, dict):
+        if "_one_rev_height" in source and "_band_x1" in source:
+            return source
+        return normalize_recipe(source)
+
+    path = Path(source)
+    if not path.exists():
+        raise FileNotFoundError(f"Recipe JSON not found:\n{path}")
+
+    with open(path, "r", encoding="utf-8-sig") as f:
+        data = json.load(f)
+
+    recipe = normalize_recipe(data)
+    recipe["_recipe_path"] = str(path)
+    recipe["_recipe_dir"] = str(path.parent)
+    return recipe
+
+
+def resolve_recipe_template_path(recipe: dict) -> Path:
+    """
+    Resolve the template file for this recipe.
+
+    Order: template_path as written -> relative to the recipe folder ->
+    same file name inside the recipe folder (survives moving/copying the
+    recipes_fast folder to another PC or drive).
+    """
+    value = ""
+    for key in ("template_path", "roi_template_path", "template_image"):
+        v = str(recipe.get(key, "")).strip()
+        if v:
+            value = v
+            break
+    if not value:
+        raise FileNotFoundError("Recipe has no template_path.")
+
+    recipe_dir = recipe.get("_recipe_dir")
+    p = Path(value)
+    candidates = [p]
+    if recipe_dir:
+        candidates.append(Path(recipe_dir) / p)
+        candidates.append(Path(recipe_dir) / p.name)
+
+    for c in candidates:
+        if c.is_file():
+            return c
+
+    raise FileNotFoundError(
+        "Recipe template not found. Tried:\n  "
+        + "\n  ".join(str(c) for c in candidates)
+    )
+
+
+def _load_template_u8(path: Path) -> np.ndarray:
+    tpl = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if tpl is None:
+        raise FileNotFoundError(f"Could not read template: {path}")
+    if tpl.ndim == 3:
+        tpl = cv2.cvtColor(tpl[:, :, :3], cv2.COLOR_BGR2GRAY)
+    if tpl.dtype != np.uint8:
+        # Same 1st-99th percentile stretch the production image path uses.
+        a = tpl.astype(np.float32)
+        lo, hi = float(np.percentile(a, 1)), float(np.percentile(a, 99))
+        if hi <= lo:
+            lo, hi = float(a.min()), float(a.max())
+        tpl = (np.clip((a - lo) / max(hi - lo, 1e-6), 0, 1) * 255).astype(np.uint8)
+    return np.ascontiguousarray(tpl)
+
+
+_RUNTIME_CACHE: dict = {}
+_RUNTIME_LOCK = threading.Lock()
+
+
+def get_runtime(recipe: dict):
+    """
+    Return (template_u8, template_cache) for a normalised recipe.
+    Cached per (template file, mtime) so production pays the CLAHE/gradient
+    set-up once, not once per tyre.
+    """
+    path = resolve_recipe_template_path(recipe)
+    key = (str(path.resolve()), path.stat().st_mtime_ns, tuple(TEMPLATE_SCALES))
+
+    with _RUNTIME_LOCK:
+        hit = _RUNTIME_CACHE.get(key)
+        if hit is not None:
+            return hit
+
+        template = _load_template_u8(path)
+        cache = build_template_cache(template, TEMPLATE_SCALES)
+        _RUNTIME_CACHE.clear()          # keep one model in memory
+        _RUNTIME_CACHE[key] = (template, cache)
+        return template, cache
+
+
+def detect_pair(raw: np.ndarray, recipe: dict, template_cache: dict) -> dict:
+    """
+    Find the taught ROI twice, one tyre revolution apart.
+
+    This is the detection flow of sidewall1_new_2.process_image(), minus
+    cropping / saving / printing:
+
+      A) FAST phase prefilter   (parallel scales, validated)
+      B) ROBUST phase search    (raw + CLAHE + gradient ranking)
+      C) anchored safety fallback (taught-Y fast path -> boundary-aware search)
+
+    A pair is accepted when geometry passes AND (normal recipe scores pass OR
+    template identity passes) -- identical to the original crop_pair_ok rule.
+
+    `raw` must be uint8, single channel (see module docstring).
+    Returns a dict; `found` is the crop-ready flag.
+    """
+    if raw.ndim != 2 or raw.dtype != np.uint8:
+        raise ValueError(
+            "detect_pair needs an 8-bit single-channel image "
+            f"(got dtype={raw.dtype}, shape={raw.shape}). "
+            "Percentile-stretch 16-bit sources first."
+        )
+
+    t_start = time.perf_counter()
+    h, w = raw.shape
+
+    timing = {"phase_prefilter": 0.0, "phase_robust": 0.0,
+              "boundary": 0.0, "fallback_r1": 0.0, "fallback_r2": 0.0}
+
+    r1 = r2 = None
+    r1_mode = r2_mode = "not_run"
+    pair_found = False
+
+    def _result(found, top=None, bottom=None, **extra):
+        out = {
+            "found": bool(found),
+            "top": top,
+            "bottom": bottom,
+            "r1_mode": r1_mode,
+            "r2_mode": r2_mode,
+            "image_size": (int(w), int(h)),
+            "one_rev_height": int(recipe["_one_rev_height"]),
+            "threshold": get_runtime_threshold(recipe),
+            "search_band": _phase_search_band(raw.shape, recipe),
+            "timing": dict(timing, total=time.perf_counter() - t_start),
+        }
+        out.update(extra)
+        return out
+
+    # --------------------------------------------------------
+    # A + B: phase-independent search
+    # --------------------------------------------------------
+    if PHASE_INDEPENDENT_ROI1:
+        if FAST_PHASE_PREFILTER:
+            t0 = time.perf_counter()
+            a, b, ma, mb = detect_phase_fast_prefilter_pair(
+                raw, recipe, template_cache
+            )
+            timing["phase_prefilter"] = time.perf_counter() - t0
+            if a is not None and b is not None:
+                r1, r2, r1_mode, r2_mode = a, b, ma, mb
+                pair_found = True
+
+        if not pair_found:
+            t0 = time.perf_counter()
+            a, b, ma, mb = detect_phase_independent_pair(
+                raw, recipe, template_cache
+            )
+            timing["phase_robust"] = time.perf_counter() - t0
+            if a is not None and b is not None:
+                r1, r2, r1_mode, r2_mode = a, b, ma, mb
+                pair_found = True
+
+    # --------------------------------------------------------
+    # C: anchored safety fallback (uses the taught ROI1 Y)
+    # --------------------------------------------------------
+    if not pair_found:
+        fast_band = get_fast_recipe_band(raw.shape, recipe)
+
+        t0 = time.perf_counter()
+        r1 = _fast_detect_roi1_recipe_only(raw, recipe, template_cache, fast_band)
+        timing["fallback_r1"] += time.perf_counter() - t0
+        r1_mode = "ultrafast_recipe_primary"
+
+        fast_pair_ok = False
+        r2 = None
+        r2_mode = "not_run"
+
+        r1_fast_identity_ok = False
+        if r1 is not None:
+            r1_fast_identity_ok, _ = _candidate_identity_status(
+                raw, r1, template_cache, recipe
+            )
+
+        if (
+            r1 is not None
+            and (
+                r1["score"] >= get_runtime_threshold(recipe)
+                or (
+                    r1["score"] >= FAST_MIN_CANDIDATE_SCORE
+                    and r1_fast_identity_ok
+                )
+            )
+        ):
+            r1 = finalize_r_score(raw, r1, template_cache)
+
+            t0 = time.perf_counter()
+            r2 = _fast_jump_roi2(raw, recipe, template_cache, fast_band, r1)
+            timing["fallback_r2"] += time.perf_counter() - t0
+            r2_mode = "ultrafast_direct_one_rev_jump"
+
+            if r2 is not None:
+                r2 = finalize_r_score(raw, r2, template_cache)
+                top_f, bottom_f = (r1, r2) if r1["y"] <= r2["y"] else (r2, r1)
+                fast_geometry_ok, _ = _geometry_status(top_f, bottom_f, recipe)
+                fast_identity_ok, _ = _pair_identity_status(
+                    raw, top_f, bottom_f, template_cache, recipe
+                )
+                fast_pair_ok = bool(fast_geometry_ok and fast_identity_ok)
+
+        if not fast_pair_ok:
+            if not ENABLE_SLOW_FALLBACK:
+                return _result(False, reason="no valid pair; slow fallback disabled")
+
+            t0 = time.perf_counter()
+            boundary = detect_tyre_boundary(raw, recipe)
+            side_band = get_sidewall_band(raw.shape, recipe, boundary)
+            recipe_band = get_recipe_band(raw.shape, recipe, boundary)
+            timing["boundary"] += time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            r1, r1_mode = detect_r1(
+                raw, recipe, template_cache, recipe_band, side_band=side_band
+            )
+            timing["fallback_r1"] += time.perf_counter() - t0
+
+            if r1 is None:
+                return _result(False, reason="ROI1 detection failed (no candidate)")
+
+            r1 = finalize_r_score(raw, r1, template_cache)
+
+            t0 = time.perf_counter()
+            r2, r2_mode = detect_r2(raw, recipe, template_cache, side_band, r1)
+            timing["fallback_r2"] += time.perf_counter() - t0
+
+            if r2 is None:
+                return _result(False, reason="ROI2 detection failed (no candidate)")
+
+            r2 = finalize_r_score(raw, r2, template_cache)
+
+    # --------------------------------------------------------
+    # Validation (same rules as the original)
+    # --------------------------------------------------------
+    top, bottom = (r1, r2) if r1["y"] <= r2["y"] else (r2, r1)
+
+    geometry_ok, geometry_reason = _geometry_status(top, bottom, recipe)
+    valid, validation_reason = validate_pair(top, bottom, recipe)
+    identity_ok, identity_metrics = _pair_identity_status(
+        raw, top, bottom, template_cache, recipe
+    )
+
+    crop_pair_ok = bool(geometry_ok and (valid or identity_ok))
+
+    if crop_pair_ok:
+        reason = None
+    else:
+        reason = (
+            "pair rejected: "
+            + ("geometry failed (" + geometry_reason + ")"
+               if not geometry_ok
+               else "recipe score check failed (" + validation_reason + ") "
+                    "and template identity failed (ROI1="
+                    f"{identity_metrics['top']['score']:.3f}, "
+                    f"ROI2={identity_metrics['bottom']['score']:.3f}, "
+                    f"required={identity_metrics['top']['required']:.3f})")
+        )
+
+    return _result(
+        crop_pair_ok,
+        top=top,
+        bottom=bottom,
+        reason=reason,
+        geometry_ok=bool(geometry_ok),
+        geometry_reason=geometry_reason,
+        score_pass=bool(valid),
+        validation_reason=validation_reason,
+        identity_ok=bool(identity_ok),
+        identity_metrics=identity_metrics,
+        gap=int(bottom["y"] - top["y"]),
+        x_diff=int(abs(bottom["x"] - top["x"])),
+    )
+
+
+def save_debug_overlay(raw: np.ndarray, result: dict, recipe: dict, path) -> Path:
+    """Write the annotated full-raw verification JPEG (tyre edges, ROI band,
+    R1/R2 boxes, one-rev prediction, crop lines)."""
+    h, w = raw.shape[:2]
+    top, bottom = result.get("top"), result.get("bottom")
+
+    boundary = detect_tyre_boundary(raw, recipe)
+    side_band = get_sidewall_band(raw.shape, recipe, boundary)
+    recipe_band = _phase_search_band(raw.shape, recipe)
+
+    roi = None
+    if top is not None and bottom is not None:
+        roi = (0, int(top["y"]), int(w), int(bottom["y"] - top["y"]))
+
+    ok = bool(result.get("found"))
+    dbg = create_detection_debug(
+        raw,
+        boundary,
+        recipe_band,
+        side_band,
+        recipe,
+        r1=top,
+        r2=bottom,
+        roi=roi,
+        status=(
+            f"{result.get('r1_mode')} | {result.get('r2_mode')} | "
+            f"{result.get('reason') or result.get('geometry_reason', '')}"
+        ),
+        process_success=ok,
+        detection_passed=bool(result.get("score_pass", False)),
+    )
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(path), dbg, [cv2.IMWRITE_JPEG_QUALITY, DEBUG_JPEG_QUALITY]):
+        raise OSError(f"Unable to write debug overlay: {path}")
+    return path

@@ -29,6 +29,10 @@ import torch
 
 from src.COMMON.config import get_config
 from src.COMMON.structured_logging import get_logger
+from src.COMMON.capture_image_io import (
+    TIFF_DEFLATE_EXTENSION,
+    write_capture_image,
+)
 from src.COMMON.barcode_context import build_barcode_context
 from src.COMMON.ai_bundle_preflight import assert_loaded_ai_bundle_ready
 from src.COMMON.inspection_failure_policy import apply_inspection_failure_policy
@@ -53,7 +57,7 @@ DEFAULT_TYRE_NAME = _config.inference.default_tyre_name
 
 # Local mode never touches the camera. Deployment mode uses the real capture.
 CAMERA_CAPTURE_ENABLED = bool(_config.deployment_mode)
-CAPTURE_IMAGE_FORMAT = ".png"
+CAPTURE_IMAGE_FORMAT = TIFF_DEFLATE_EXTENSION
 CAPTURE_JPEG_QUALITY = 95
 AI_PIPELINE_CONFIGURED = True
 
@@ -282,16 +286,9 @@ def _camera_serial_folder(cycle_capture_dir: str, serial: str) -> str:
 
 
 def _save_image(img_np: np.ndarray, out_path: str) -> None:
-    ext = os.path.splitext(out_path)[1].lower()
-    image = img_np
-    if image.dtype == np.uint16 and ext not in (".png", ".tiff", ".tif"):
-        image = (image / 256).astype(np.uint8)
-    if ext in (".jpg", ".jpeg"):
-        ok = cv2.imwrite(out_path, image, [cv2.IMWRITE_JPEG_QUALITY, CAPTURE_JPEG_QUALITY])
-    else:
-        ok = cv2.imwrite(out_path, image)
-    if not ok:
-        raise IOError(f"Failed to save image: {out_path}")
+    # Production camera captures are persisted losslessly.  TIFF+DEFLATE keeps
+    # uint8/uint16 samples unchanged while reducing disk usage versus BMP/raw.
+    write_capture_image(out_path, img_np)
 
 
 def capture_and_save_images(

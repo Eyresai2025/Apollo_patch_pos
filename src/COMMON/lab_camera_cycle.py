@@ -103,14 +103,73 @@ def _default_media_root() -> Path:
     return _project_root() / "media"
 
 
+# Lab-only operator settings (never written to the production .env).
+LAB_PROFILE_FILENAME = "lab_camera_settings.json"
+LAB_CAMERA_FIELDS = ("SERIAL", "WIDTH", "CAMERA_HEIGHT", "FINAL_HEIGHT", "PIXEL_FORMAT", "EXPOSURE_TIME", "GAIN", "ACQUISITION_LINE_RATE_ENABLE", "ACQUISITION_LINE_RATE", "SOFTWARE_FFC_ENABLED")
+
+
+def lab_camera_settings_path(media_root: Optional[str | Path] = None) -> Path:
+    env = load_env_file()
+    runtime = _env_str(env, "APOLLO_RUNTIME_ROOT", "")
+    if runtime:
+        root = Path(runtime).expanduser() / "media"
+    else:
+        root = Path(media_root) if media_root else _default_media_root()
+    return root.resolve() / LAB_PROFILE_FILENAME
+
+
+def read_saved_lab_camera_settings(media_root: Optional[str | Path] = None) -> Dict[str, str]:
+    path = lab_camera_settings_path(media_root)
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid lab camera settings: {path}")
+    permitted = {"LAB_ACTIVE_SIDES", "LAB_2K_AUTO_LINE_RATE"}
+    for side in ALL_SIDES:
+        permitted.update(f"LAB_CAM_{SIDE_ENV_NAMES[side]}_{field}" for field in LAB_CAMERA_FIELDS)
+    return {str(k): str(v) for k, v in data.items() if k in permitted}
+
+
+def save_lab_camera_settings(settings: Dict[str, str], media_root: Optional[str | Path] = None) -> Path:
+    path = lab_camera_settings_path(media_root)
+    sides = _split_sides(settings.get("LAB_ACTIVE_SIDES", ""), default=())
+    if not sides:
+        raise ValueError("Select at least one Lab Camera role")
+    for side in sides:
+        prefix = f"LAB_CAM_{SIDE_ENV_NAMES[side]}_"
+        if not settings.get(prefix + "SERIAL", "").strip():
+            raise ValueError(f"Missing serial number for {side}")
+        width = int(settings[prefix + "WIDTH"])
+        camera_height = int(settings[prefix + "CAMERA_HEIGHT"])
+        final_height = int(settings[prefix + "FINAL_HEIGHT"])
+        if width <= 0 or camera_height <= 0 or final_height < camera_height or final_height % camera_height:
+            raise ValueError(f"Invalid width/height or non-multiple final height for {side}")
+        if settings[prefix + "PIXEL_FORMAT"] not in ("Mono8", "Mono16"):
+            raise ValueError(f"Invalid pixel format for {side}")
+        if float(settings[prefix + "EXPOSURE_TIME"]) <= 0 or float(settings[prefix + "GAIN"]) < 0:
+            raise ValueError(f"Invalid exposure/gain for {side}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    temp.replace(path)
+    return path
+
+
 def _resolve_media_relative(path_value: str, media_root: Path) -> Path:
+    """Resolve lab-relative paths within the configured media root.
+
+    LAB_CAPTURE_ROOT=media/LabCapture resolves to <runtime>/media/LabCapture,
+    never <project>/media/LabCapture when APOLLO_RUNTIME_ROOT is configured.
+    Absolute operator-specified paths are still respected.
+    """
     path = Path(path_value)
     if path.is_absolute():
         return path
-    # "media/LabCapture" should resolve under project root, not media/media.
-    if path.parts and path.parts[0].lower() == "media":
-        return _project_root() / path
-    return media_root / path
+    parts = path.parts
+    if parts and parts[0].lower() == "media":
+        parts = parts[1:]
+    return media_root.joinpath(*parts)
 
 
 def _make_cycle_id() -> str:
@@ -138,9 +197,9 @@ def _save_uint16_ffc_png_like_auto(path: Path, image: np.ndarray) -> None:
             f"Lab AI input must be single-channel Mono image. "
             f"Got shape={getattr(image, 'shape', None)} dtype={getattr(image, 'dtype', None)}"
         )
-    if image.dtype != np.uint16:
+    if image.dtype not in (np.uint8, np.uint16):
         raise RuntimeError(
-            f"Lab AI input must be 16-bit software-FFC-corrected image. "
+            f"Lab AI input must be Mono8 or Mono16 software-FFC-corrected image. "
             f"Got dtype={image.dtype}. Check LAB_CAM_<SIDE>_PIXEL_FORMAT=Mono16 "
             f"and LAB_CAM_<SIDE>_SOFTWARE_FFC_ENABLED=True."
         )
@@ -170,9 +229,9 @@ def _require_lab_ffc_applied(
     if image is None:
         raise RuntimeError(f"Camera capture did not return side={side}")
 
-    if image.dtype != np.uint16:
+    if image.dtype not in (np.uint8, np.uint16):
         raise RuntimeError(
-            f"Lab capture side={side} is not 16-bit. "
+            f"Lab capture side={side} must be Mono8 or Mono16. "
             f"dtype={image.dtype}, shape={getattr(image, 'shape', None)}. "
             f"Set LAB_CAM_{SIDE_ENV_NAMES.get(side, side).upper()}_PIXEL_FORMAT=Mono16."
         )
@@ -192,7 +251,7 @@ def _log_lab_capture_settings(
     active_sides: List[str],
 ) -> None:
     """Print the exact Lab capture settings used for the AI-input images."""
-    _log(callback, "LAB AI input requirement: Mono16 + software FFC corrected + uint16 PNG")
+    _log(callback, "LAB AI input requirement: Mono8/Mono16 + software FFC + native-depth PNG")
     _log(callback, "LAB settings source: .env LAB_CAM_<SIDE>_* values only")
 
     for cam in getattr(manager, "cameras", []) or []:
@@ -254,11 +313,18 @@ class LabCameraConfig:
 
 def read_lab_camera_config(media_root: Optional[str | Path] = None) -> LabCameraConfig:
     env = load_env_file()
-    root = Path(media_root).resolve() if media_root else _default_media_root().resolve()
+    env.update(read_saved_lab_camera_settings(media_root))
+    # APOLLO_RUNTIME_ROOT is authoritative for LabCapture, LabOutput, and SKU
+    # inference assets. The UI may still pass <project>/media from older code.
+    runtime_root = _env_str(env, "APOLLO_RUNTIME_ROOT", "")
+    if runtime_root:
+        root = (Path(runtime_root).expanduser() / "media").resolve()
+    else:
+        root = Path(media_root).resolve() if media_root else _default_media_root().resolve()
 
     active_sides = _split_sides(_env_str(env, "LAB_ACTIVE_SIDES", "sidewall1,tread"))
     r_source = _env_str(env, "PATCHCORE_R_SOURCE_SIDE", "sidewall1").strip().lower() or "sidewall1"
-    if any(side in OFFSET_SIDES for side in active_sides) and r_source not in active_sides:
+    if any(side in OFFSET_SIDES for side in active_sides) and r_source not in active_sides and not any(s in active_sides for s in ("sidewall1", "sidewall2")):
         raise ValueError(
             f"LAB_ACTIVE_SIDES contains offset side(s) {sorted(set(active_sides) & OFFSET_SIDES)}, "
             f"so it must also include PATCHCORE_R_SOURCE_SIDE={r_source}. "
@@ -299,6 +365,9 @@ def _copy_lab_camera_overrides_to_hardware_env(ht_module: Any, env: Dict[str, st
 
     # Force software trigger for lab. No PLC read or PLC result send happens here.
     hw_env["CAM_TRIGGER_MODE"] = "software"
+    # Lab-only flag: the manager validates active roles instead of requiring all five.
+    hw_env["CAM_LAB_ACTIVE_ONLY"] = "True"
+    hw_env["LAB_2K_AUTO_LINE_RATE"] = str(env.get("LAB_2K_AUTO_LINE_RATE", "True"))
 
     active_set = set(active_sides)
     for side in ALL_SIDES:
@@ -333,6 +402,18 @@ def _copy_lab_camera_overrides_to_hardware_env(ht_module: Any, env: Dict[str, st
             if lab_key in env and str(env[lab_key]).strip() != "":
                 hw_env[f"CAM_{side_env}_{field}"] = str(env[lab_key]).strip()
 
+    # Catch missing active camera serials before starting Arena discovery.
+    missing_active = [
+        side for side in active_sides
+        if not str(hw_env.get(f"CAM_{SIDE_ENV_NAMES[side]}_SERIAL", "")).strip()
+    ]
+    if missing_active:
+        hw_env.clear()
+        hw_env.update(old_env)
+        raise RuntimeError(
+            "Lab camera serial missing for enabled side(s): " + ", ".join(missing_active)
+        )
+
     return old_env
 
 
@@ -345,9 +426,89 @@ def _restore_hardware_env(ht_module: Any, old_env: Dict[str, str], old_trigger_m
         pass
 
 
+
+def _resolve_existing_lab_images(capture_dir: Path, cfg: LabCameraConfig) -> tuple[Dict[str, str], str, str, Dict[str, Any], bool]:
+    """Load an Apollo cycle or accept a manually assembled image-only folder.
+
+    Manual folders are read-only; synthetic metadata is saved to LabOutput.
+    """
+    if not capture_dir.is_dir():
+        raise NotADirectoryError(f"Selected LabCapture folder does not exist: {capture_dir}")
+
+    meta_path = capture_dir / "lab_capture_metadata.json"
+    if meta_path.is_file():
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        if str(metadata.get("sku_name", "")).strip() != cfg.sku_name:
+            raise ValueError(
+                f"Capture SKU {metadata.get('sku_name')!r} != configured SKU {cfg.sku_name!r}"
+            )
+        raw_map = metadata.get("image_map")
+        if not isinstance(raw_map, dict):
+            raise ValueError(f"Capture metadata has no valid image_map: {meta_path}")
+        image_map = {}
+        for side in cfg.active_sides:
+            raw_path = raw_map.get(side)
+            if not raw_path:
+                raise FileNotFoundError(f"Capture metadata is missing required side '{side}': {meta_path}")
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = capture_dir / candidate
+            candidate = candidate.resolve()
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Existing capture image missing for {side}: {candidate}")
+            image_map[side] = str(candidate)
+        cycle_id = str(metadata.get("cycle_id") or capture_dir.name)
+        return image_map, cycle_id, capture_dir.parent.name, metadata, False
+
+    # Manual capture folder: match exact side names, case-insensitively, and
+    # avoid guessing from names such as sidewall1_preview.png or patches.
+    allowed_extensions = {".png", ".tif", ".tiff", ".bmp", ".jpg", ".jpeg"}
+    files = [p for p in capture_dir.iterdir() if p.is_file() and p.suffix.lower() in allowed_extensions]
+    by_stem: Dict[str, List[Path]] = {}
+    for path in files:
+        by_stem.setdefault(path.stem.casefold(), []).append(path)
+    aliases = {"innerwall": ("innerwall", "inner"), "sidewall1": ("sidewall1",),
+               "sidewall2": ("sidewall2",), "tread": ("tread",), "bead": ("bead",)}
+    image_map: Dict[str, str] = {}
+    for side in cfg.active_sides:
+        matches = []
+        for alias in aliases[side]:
+            matches.extend(by_stem.get(alias, []))
+        if not matches:
+            raise FileNotFoundError(
+                f"Manual capture missing '{side}' image in {capture_dir}. "
+                f"Expected {side}.png (or .tif/.tiff/.bmp/.jpg/.jpeg). "
+                f"Found: {', '.join(sorted(p.name for p in files)) or '(no images)'}"
+            )
+        if len(matches) != 1:
+            raise ValueError(f"Ambiguous manual capture images for {side}: {[p.name for p in matches]}")
+        image_map[side] = str(matches[0].resolve())
+
+    # This uniquely identifies each manual inference run and avoids overwriting
+    # a previous run against the same source folder.
+    cycle_id = _make_cycle_id()
+    date_folder = _today()
+    metadata = {
+        "cycle_id": cycle_id,
+        "sku_name": cfg.sku_name,
+        "tyre_name": cfg.tyre_name,
+        "active_sides": list(cfg.active_sides),
+        "capture_dir": str(capture_dir),
+        "image_map": image_map,
+        "ai_input_mode": "manual_existing_images_unverified",
+        "trigger_mode": "none_manual_reuse",
+        "plc_enabled": False,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "source_type": "manual_image_folder",
+    }
+    return image_map, cycle_id, date_folder, metadata, True
+
+
 def run_lab_camera_cycle(
     media_root: Optional[str | Path] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
+    inference_method: str = "patchcore",
+    existing_capture_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Run one lab camera software-trigger AI cycle.
 
@@ -359,127 +520,117 @@ def run_lab_camera_cycle(
     """
     cfg = read_lab_camera_config(media_root)
     if not cfg.enabled:
-        raise RuntimeError("LAB_CAMERA_MODE_ENABLED is False in .env")
+        raise RuntimeError('LAB_CAMERA_MODE_ENABLED is False')
+    method = str(inference_method).strip().lower()
+    if method not in {'patchcore', 'dinov2', 'subpatch', 'compare', 'compare_all', 'resnet34', 'compare_four'}:
+        raise ValueError(f'Unknown lab inference method: {inference_method}')
 
     env = load_env_file()
-    cycle_id = _make_cycle_id()
-    date_folder = _today()
-    capture_dir = cfg.capture_root / cfg.sku_name / date_folder / cycle_id
-    output_root = cfg.output_root / cfg.sku_name / date_folder
-    output_dir = output_root / cycle_id
-    capture_dir.mkdir(parents=True, exist_ok=True)
-    output_root.mkdir(parents=True, exist_ok=True)
+    env.update(read_saved_lab_camera_settings(media_root))
+    manual_capture = False
+    if existing_capture_dir:
+        capture_dir = Path(existing_capture_dir).resolve()
+        image_map, cycle_id, date_folder, metadata, manual_capture = _resolve_existing_lab_images(capture_dir, cfg)
+        _log(progress_callback, f'Reusing {"manual image folder" if manual_capture else "saved lab capture"}: {capture_dir}')
+        _log(progress_callback, f'Validated input sides: {", ".join(image_map)}')
+    else:
+        cycle_id = _make_cycle_id()
+        date_folder = _today()
+        capture_dir = cfg.capture_root / cfg.sku_name / date_folder / cycle_id
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        image_map = {}
 
-    _log(progress_callback, "LAB CAMERA CYCLE STARTED")
-    _log(progress_callback, f"SKU={cfg.sku_name} | tyre={cfg.tyre_name} | sides={cfg.active_sides}")
-    _log(progress_callback, "Trigger=SOFTWARE | PLC=DISABLED | PLC result send=DISABLED")
-
-    import src.camera.HARDWARE_TRIGGER as HT
-    from src.COMMON.cycle_engine import preload_live_runtimes, run_cycle
-
-    old_env: Dict[str, str] = {}
-    old_trigger_mode = getattr(HT, "TRIGGER_MODE", "plc_software")
-    manager = None
-
-    try:
-        old_env = _copy_lab_camera_overrides_to_hardware_env(HT, env, cfg.active_sides)
-        HT.TRIGGER_MODE = "software"
-
-        _log(progress_callback, "Loading PatchCore runtime only for lab active sides...")
-        runtimes = preload_live_runtimes(
-            sku_name=cfg.sku_name,
-            media_root=str(cfg.media_root),
-            device=cfg.device,
-            tyre_name=cfg.tyre_name,
-            sides_to_run=cfg.active_sides,
+    output_dir = cfg.output_root / cfg.sku_name / date_folder / cycle_id
+    output_dir.mkdir(parents=True,exist_ok=True)
+    if manual_capture:
+        # Do not create metadata next to or change the operator's source images.
+        (output_dir / 'lab_capture_metadata.json').write_text(
+            json.dumps(metadata, indent=2), encoding='utf-8'
         )
+        _log(progress_callback, f'Manual capture metadata saved: {output_dir / "lab_capture_metadata.json"}')
+    _log(progress_callback, f'Lab method={method} SKU={cfg.sku_name} cycle={cycle_id}')
+    _log(progress_callback, 'PLC DISABLED. Software trigger only when capturing.')
 
-        _log(progress_callback, "Connecting selected lab cameras...")
-        manager = HT.MultiCameraManager(plc_interface=None)
-        if not manager.cameras:
-            raise RuntimeError("No lab cameras configured. Check LAB_ACTIVE_SIDES and camera serial env values.")
-
-        _log_lab_capture_settings(progress_callback, manager, cfg.active_sides)
-
-        _log(progress_callback, "Starting camera streams...")
-        manager.start_all_streams()
-
-        # No separate trigger button. This button click itself starts the software capture.
-        _log(progress_callback, "Capturing current rotating tyre with software trigger...")
-        captured = manager.capture_all(sides_to_capture=cfg.active_sides)
-
-        image_map: Dict[str, str] = {}
-        lab_ffc_stats: Dict[str, Dict[str, Any]] = {}
-
-        for side in cfg.active_sides:
-            img = captured.get(side)
-            stats = _require_lab_ffc_applied(side, manager, img)
-            lab_ffc_stats[side] = stats
-
-            # Keep the existing Lab save path exactly the same.
-            # Only the save logic/image type is made identical to Auto 16-bit FFC output.
-            out_path = capture_dir / f"{side}.png"
-            _save_uint16_ffc_png_like_auto(out_path, img)
-
-            # IMPORTANT: PatchCore must read this saved 16-bit FFC corrected PNG.
-            image_map[side] = str(out_path)
-
-            _log(
-                progress_callback,
-                f"SAVE_FFC_16BIT_OK {side}: {out_path.name} "
-                f"shape={getattr(img, 'shape', None)} dtype={getattr(img, 'dtype', None)} "
-                f"target={stats.get('target', 0.0):.2f} "
-                f"gain_min={stats.get('gain_min', 0.0):.4f} "
-                f"gain_max={stats.get('gain_max', 0.0):.4f} "
-                f"saturated_pixels={stats.get('saturated_pixels', 0)}"
-            )
-
-        metadata = {
-            "cycle_id": cycle_id,
-            "sku_name": cfg.sku_name,
-            "tyre_name": cfg.tyre_name,
-            "active_sides": cfg.active_sides,
-            "capture_dir": str(capture_dir),
-            "output_dir": str(output_dir),
-            "trigger_mode": "software",
-            "plc_enabled": False,
-            "send_result_to_plc": False,
-            "ai_input_mode": "16bit_software_ffc_corrected_png",
-            "image_map": image_map,
-            "lab_ffc_stats": lab_ffc_stats,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        with open(capture_dir / "lab_capture_metadata.json", "w", encoding="utf-8") as file:
-            json.dump(metadata, file, indent=2)
-
-        _log(progress_callback, "Running PatchCore AI on lab capture...")
-        result = run_cycle(
-            image_map=image_map,
-            runtimes=runtimes,
-            output_root=str(output_root),
-            cycle_id=cycle_id,
-            sides_to_run=cfg.active_sides,
-            sku_name=cfg.sku_name,
-            tyre_name=cfg.tyre_name,
-        )
-
-        result["lab_mode"] = True
-        result["capture_dir"] = str(capture_dir)
-        result["output_dir"] = str(output_dir)
-        result["trigger_mode"] = "software"
-        result["plc_enabled"] = False
-        result["send_result_to_plc"] = False
-        result["ai_input_mode"] = "16bit_software_ffc_corrected_png"
-        result["lab_ffc_stats"] = lab_ffc_stats
-
-        _log(progress_callback, f"LAB CAMERA CYCLE COMPLETED | result={result.get('final_label')}")
-        _log(progress_callback, f"Output: {output_dir}")
-        return result
-
-    finally:
+    if not existing_capture_dir:
+        import src.camera.HARDWARE_TRIGGER as HT
+        old_env = {}
+        old_trigger_mode = getattr(HT,'TRIGGER_MODE','plc_software')
+        manager = None
         try:
-            if manager is not None and not cfg.keep_streams_open:
-                _log(progress_callback, "Stopping lab camera streams...")
-                manager.close_all()
+            old_env = _copy_lab_camera_overrides_to_hardware_env(HT, env, cfg.active_sides)
+            HT.TRIGGER_MODE = 'software'
+            _log(progress_callback,'Connecting selected lab cameras...')
+            manager = HT.MultiCameraManager(plc_interface=None)
+            if not manager.cameras:
+                raise RuntimeError('No lab cameras configured')
+            _log_lab_capture_settings(progress_callback,manager,cfg.active_sides)
+            manager.start_all_streams()
+            _log(progress_callback,'Software-triggering camera capture...')
+            captured=manager.capture_all(sides_to_capture=cfg.active_sides)
+            ffc_stats={}
+            for side in cfg.active_sides:
+                img = captured.get(side)
+                stats = _require_lab_ffc_applied(side, manager, img)
+                ffc_stats[side] = stats
+                path = capture_dir / f'{side}.png'
+                _save_uint16_ffc_png_like_auto(path,img)
+                image_map[side] = str(path)
+                _log(progress_callback,f'SAVED {side}: {path}')
+            metadata = {
+                'cycle_id':cycle_id,'sku_name':cfg.sku_name,'tyre_name':cfg.tyre_name,
+                'active_sides':list(image_map),'capture_dir':str(capture_dir),
+                'image_map':image_map,'lab_ffc_stats':ffc_stats,
+                'ai_input_mode':'native_depth_software_ffc_corrected_png','trigger_mode':'software',
+                'plc_enabled':False,'created_at':datetime.now().isoformat(timespec='seconds')}
+            (capture_dir/'lab_capture_metadata.json').write_text(json.dumps(metadata,indent=2),encoding='utf-8')
         finally:
-            _restore_hardware_env(HT, old_env, old_trigger_mode)
+            try:
+                if manager is not None:
+                    manager.close_all()
+            finally:
+                _restore_hardware_env(HT,old_env,old_trigger_mode)
+
+    outputs={}
+    if method in ('patchcore','compare','compare_all','compare_four'):
+        from src.COMMON.cycle_engine import preload_live_runtimes,run_cycle
+        _log(progress_callback,'Loading PatchCore runtimes...')
+        runtimes=preload_live_runtimes(sku_name=cfg.sku_name,media_root=str(cfg.media_root),
+                                      device=cfg.device,tyre_name=cfg.tyre_name,
+                                      sides_to_run=list(image_map))
+        _log(progress_callback,'Running PatchCore on shared capture...')
+        outputs['patchcore']=run_cycle(image_map=image_map,runtimes=runtimes,
+            output_root=str(output_dir/'PatchCore'),cycle_id=cycle_id,
+            sides_to_run=list(image_map),sku_name=cfg.sku_name,tyre_name=cfg.tyre_name)
+    if method in ('dinov2','compare','compare_all','compare_four'):
+        from src.COMMON.lab_dinov2_adapter import run_dinov2_v10
+        _log(progress_callback,'Validating DINOv2 assets and running V10...')
+        outputs['dinov2']=run_dinov2_v10(cfg.media_root,cfg.sku_name,image_map,
+                                        output_dir/'DINOv2',progress_callback)
+    if method in ('subpatch', 'compare_all', 'compare_four'):
+        from src.COMMON.lab_subpatch_adapter import run_subpatch_v3
+        _log(progress_callback, 'Validating SubPatch V3 assets and running...')
+        outputs['subpatch'] = run_subpatch_v3(cfg.media_root, cfg.sku_name, image_map,
+                                             output_dir/'SubPatch', progress_callback)
+    if method in ('resnet34', 'compare_four'):
+        from src.COMMON.lab_resnet34_adapter import run_resnet34_v4
+        _log(progress_callback, 'Validating ResNet34 V4 assets and running...')
+        outputs['resnet34'] = run_resnet34_v4(cfg.media_root, cfg.sku_name, image_map,
+                                               output_dir/'ResNet34', progress_callback)
+    result={
+        'lab_mode':True,'method':method,'algorithms':outputs,
+        'cycle_id':cycle_id,'capture_dir':str(capture_dir),'output_dir':str(output_dir),
+        'image_map':image_map,'plc_enabled':False,'send_result_to_plc':False,
+        'ai_input_mode':metadata.get('ai_input_mode', 'unverified_existing_capture') if existing_capture_dir else 'native_depth_software_ffc_corrected_png',
+        'final_label':str(outputs.get('patchcore',{}).get('final_label','COMPLETED')),
+    }
+    if method in ('compare','compare_all','compare_four'):
+        compare_dir=output_dir/'Comparison'
+        compare_dir.mkdir(exist_ok=True)
+        (compare_dir/'comparison.json').write_text(json.dumps({
+            'sku':cfg.sku_name,'cycle_id':cycle_id,'capture':image_map,
+            'patchcore':outputs.get('patchcore'),'dinov2':outputs.get('dinov2'),'subpatch':outputs.get('subpatch'),'resnet34':outputs.get('resnet34'),
+            'note':'Compare native outputs. DINOv2 summary is runner status only; do not infer agreement without parsed per-side verdicts.'
+        },indent=2,default=str),encoding='utf-8')
+        _log(progress_callback,'Selected comparison methods completed. Native results saved separately.')
+    _log(progress_callback, 'LAB CYCLE COMPLETED: '+str(output_dir))
+    return result

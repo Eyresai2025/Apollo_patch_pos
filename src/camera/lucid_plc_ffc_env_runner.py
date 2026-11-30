@@ -228,25 +228,31 @@ def _capture_profile_without_internal_ffc(profile: Dict[str, Any]) -> Dict[str, 
     return profile
 
 
-def _save_image(path: Path, image: np.ndarray, *, save_as_8bit: bool, png_compression: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _save_image(
+    path: Path,
+    image: np.ndarray,
+    *,
+    save_as_8bit: bool,
+    preserve_source_bit_depth: bool,
+    png_compression: int,
+) -> None:
     if image.ndim != 2:
         raise RuntimeError(f"Expected 2D mono image, got shape={image.shape}")
-
     if image.dtype not in (np.uint8, np.uint16):
-        image = image.astype(np.uint16)
+        raise RuntimeError(
+            f"Expected uint8/uint16 camera data for lossless save, got {image.dtype}"
+        )
 
-    if save_as_8bit:
+    if preserve_source_bit_depth:
+        save_image = image
+    elif save_as_8bit:
         save_image = image if image.dtype == np.uint8 else (image >> 8).astype(np.uint8)
     else:
         save_image = image if image.dtype == np.uint16 else image.astype(np.uint16) * 257
 
-    params = []
-    if path.suffix.lower() == ".png":
-        params = [cv2.IMWRITE_PNG_COMPRESSION, int(max(0, min(9, png_compression)))]
+    from src.COMMON.capture_image_io import write_capture_image
 
-    if not cv2.imwrite(str(path), save_image, params):
-        raise RuntimeError(f"cv2.imwrite failed: {path}")
+    write_capture_image(path, save_image, png_compression=png_compression)
 
 
 def _enabled_roles(profile: Dict[str, Any]) -> Iterable[str]:
@@ -306,7 +312,12 @@ def _run_validated_plc_capture() -> int:
     save_gain = _env_bool("APOLLO_SAVE_GAIN_NPY", False)
     enable_ffc = _env_bool("APOLLO_ENABLE_SOFTWARE_FFC", True)
     save_as_8bit = _env_bool("APOLLO_SAVE_AS_8BIT", True)
-    extension = ".bmp" if _env_str("APOLLO_SAVE_IMAGE_FORMAT", "png").lower() == "bmp" else ".png"
+    preserve_source_bit_depth = _env_bool("APOLLO_PRESERVE_SOURCE_BIT_DEPTH", True)
+    from src.COMMON.capture_image_io import image_extension, normalise_image_format
+    image_format = normalise_image_format(
+        _env_str("APOLLO_SAVE_IMAGE_FORMAT", "tiff_deflate")
+    )
+    extension = image_extension(image_format)
     png_compression = _env_int("APOLLO_PNG_COMPRESSION", 0)
 
     ffc_config = hw.SoftwareFFCConfig(
@@ -326,7 +337,8 @@ def _run_validated_plc_capture() -> int:
     )
     _log(
         f"[CAPTURE_PAGE] cycles={cycle_count} save_root={save_root} "
-        f"raw={save_raw} corrected={save_corrected} ffc={enable_ffc}"
+        f"raw={save_raw} corrected={save_corrected} ffc={enable_ffc} "
+        f"format={image_format} preserve_source_bit_depth={preserve_source_bit_depth}"
     )
     for role in ("sidewall1", "sidewall2", "tread", "bead", "innerwall"):
         cfg = profile["cameras"][role]
@@ -400,6 +412,7 @@ def _run_validated_plc_capture() -> int:
                         raw_path,
                         image,
                         save_as_8bit=save_as_8bit,
+                        preserve_source_bit_depth=preserve_source_bit_depth,
                         png_compression=png_compression,
                     )
                     _log(f"[{role.upper()}] SAVE_RAW_OK {raw_path}")
@@ -416,6 +429,7 @@ def _run_validated_plc_capture() -> int:
                             corrected_path,
                             image,
                             save_as_8bit=save_as_8bit,
+                            preserve_source_bit_depth=preserve_source_bit_depth,
                             png_compression=png_compression,
                         )
                         _log(f"[{role.upper()}] SAVE_FFC_OK {corrected_path}")
@@ -433,6 +447,7 @@ def _run_validated_plc_capture() -> int:
                         corrected_path,
                         image,
                         save_as_8bit=save_as_8bit,
+                        preserve_source_bit_depth=preserve_source_bit_depth,
                         png_compression=png_compression,
                     )
                     _log(f"[{role.upper()}] SAVE_CAPTURED_OK {corrected_path} ffc_disabled=True")

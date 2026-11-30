@@ -19,6 +19,8 @@ from pathlib import Path
 from copy import deepcopy
 from typing import Dict, List, Optional
 
+from src.COMMON.tyre_line_rate import calculate_station_rates, recommend_exposure_us
+from src.COMMON.capture_image_io import normalise_image_format, write_tiff_deflate
 from src.COMMON.camera_role_mapping import (
     get_authoritative_camera_role_mapping,
     camera_mapping_shared_inner_bead,
@@ -430,22 +432,8 @@ class CameraCaptureWorker(QThread):
             filename, image = item
 
             try:
-                img_8bit = cv2.normalize(
-                    image,
-                    None,
-                    0,
-                    255,
-                    cv2.NORM_MINMAX
-                )
-
-                img_8bit = img_8bit.astype(np.uint8)
-
-                cv2.imwrite(
-                    filename,
-                    img_8bit,
-                    [cv2.IMWRITE_PNG_COMPRESSION, self.settings.png_compression]
-                )
-
+                # Preserve the camera samples exactly; TIFF DEFLATE is lossless.
+                write_tiff_deflate(filename, image)
                 self.log(f"[SAVE OK] {filename}")
 
             except Exception as e:
@@ -652,7 +640,7 @@ class CameraCaptureWorker(QThread):
 
                     filename = os.path.join(
                         serial_dir,
-                        f"cam_{serial}_{timestamp}.png"
+                        f"cam_{serial}_{timestamp}.tiff"
                     )
 
                     self.save_queue.put((filename, full_img))
@@ -942,7 +930,7 @@ class ManualCameraCaptureTab(QWidget):
         right_form.addRow("Packet Size", self.packet_size_spin)
         right_form.addRow("Packet Delay", self.packet_delay_spin)
         right_form.addRow("Save Queue Size", self.save_queue_spin)
-        right_form.addRow("PNG Compression", self.png_compression_spin)
+        right_form.addRow("TIFF Compression", QLabel("DEFLATE (lossless)"))
         right_form.addRow("Number of Full Images", self.num_images_spin)
 
         settings_layout.addLayout(left_form, 0, 0)
@@ -1455,11 +1443,17 @@ class AutoPLCFFCProcessTab(QWidget):
         self.pixel_format_combo.addItems(["Mono16", "Mono8"])
         self.pixel_format_combo.setCurrentText("Mono8")
         self.output_bit_depth_combo = StrictWheelComboBox()
-        self.output_bit_depth_combo.addItems(["8-bit", "16-bit"])
-        self.output_bit_depth_combo.setCurrentText("8-bit")
+        self.output_bit_depth_combo.addItems(["Source (no conversion)", "8-bit", "16-bit"])
+        self.output_bit_depth_combo.setCurrentText("Source (no conversion)")
+        self.output_bit_depth_combo.setToolTip(
+            "Source keeps the camera uint8/uint16 samples unchanged on disk."
+        )
         self.save_format_combo = StrictWheelComboBox()
-        self.save_format_combo.addItems(["PNG", "BMP"])
-        self.save_format_combo.setCurrentText("PNG")
+        self.save_format_combo.addItems(["TIFF (DEFLATE)", "PNG", "BMP"])
+        self.save_format_combo.setCurrentText("TIFF (DEFLATE)")
+        self.save_format_combo.setToolTip(
+            "TIFF + DEFLATE is lossless and is the production inspection format."
+        )
 
         operation_form.addRow("Mode", self.mode_combo)
         operation_form.addRow("Cycles", self.num_main_spin)
@@ -1489,7 +1483,7 @@ class AutoPLCFFCProcessTab(QWidget):
         transport_form.addRow("Timeout (ms)", self.buffer_timeout_spin)
         transport_form.addRow("Packet size", self.packet_size_spin)
         transport_form.addRow("Packet delay", self.packet_delay_spin)
-        transport_form.addRow("PNG compression", self.png_compression_spin)
+        transport_form.addRow("PNG compression (PNG only)", self.png_compression_spin)
         transport_l.addLayout(transport_form)
         cap_columns.addWidget(transport_panel, 4)
 
@@ -1599,6 +1593,55 @@ class AutoPLCFFCProcessTab(QWidget):
         cam_l.addWidget(self.camera_table)
         self.load_default_camera_table()
         self.refresh_sku_profiles()
+
+        # Tyre geometry and RPM control the per-station camera line rates.
+        rate_row = QHBoxLayout()
+        rate_row.setSpacing(9)
+        self.tyre_spec_edit = QLineEdit()
+        self.tyre_spec_edit.setPlaceholderText("195/75 R15")
+        self.tyre_spec_edit.setText("195/75 R15")
+        self.tyre_spec_edit.setMinimumWidth(155)
+        self.tyre_rpm_spin = self.make_double(0.01, 3000.0, 60.0, 2)
+        self.tyre_resolution_spin = self.make_double(0.001, 10.0, 0.125, 3)
+        self.rate_calculate_btn = QPushButton("Calculate & Update Table")
+        self.rate_calculate_btn.setObjectName("PrimaryButton")
+        rate_row.addWidget(QLabel("Tyre specification"))
+        rate_row.addWidget(self.tyre_spec_edit, 2)
+        rate_row.addWidget(QLabel("RPM"))
+        rate_row.addWidget(self.tyre_rpm_spin, 1)
+        rate_row.addWidget(QLabel("mm / line"))
+        rate_row.addWidget(self.tyre_resolution_spin, 1)
+        rate_row.addWidget(self.rate_calculate_btn, 2)
+        cam_l.addLayout(rate_row)
+        exposure_row = QHBoxLayout()
+        self.auto_exposure_limit_check = QCheckBox("Auto-adjust exposure only if required (15% timing margin)")
+        self.auto_exposure_limit_check.setChecked(True)
+        self.auto_exposure_limit_check.toggled.connect(self._invalidate_line_rate_calculation)
+        exposure_row.addWidget(self.auto_exposure_limit_check)
+        exposure_row.addStretch(1)
+        cam_l.addLayout(exposure_row)
+        # 2K/manual mode: do not require tyre specification or RPM, and do not
+        # overwrite manually entered line-rate/exposure settings in the table.
+        self.manual_2k_bypass_check = QCheckBox(
+            "2K camera / manual settings - bypass tyre specification and RPM calculation"
+        )
+        self.manual_2k_bypass_check.setChecked(False)  # default: retain 4K automatic workflow
+        self.manual_2k_bypass_check.setToolTip(
+            "Checked: use camera table Line Rate and Exposure as entered, without automatic calculation. "
+            "Unchecked: tyre specification + RPM calculation required before capture."
+        )
+        self.manual_2k_bypass_check.toggled.connect(self._on_manual_2k_bypass_toggled)
+        cam_l.addWidget(self.manual_2k_bypass_check)
+        self.line_rate_status = QLabel("Enter tyre specification and RPM, then calculate before capture.")
+        self.line_rate_status.setWordWrap(True)
+        self.line_rate_status.setObjectName("TableHint")
+        cam_l.addWidget(self.line_rate_status)
+        self._calculated_line_rates = None
+        self.rate_calculate_btn.clicked.connect(self.calculate_and_populate_line_rates)
+        self.tyre_spec_edit.textChanged.connect(self._invalidate_line_rate_calculation)
+        self.tyre_rpm_spin.valueChanged.connect(self._invalidate_line_rate_calculation)
+        self.tyre_resolution_spin.valueChanged.connect(self._invalidate_line_rate_calculation)
+        self.camera_table.itemChanged.connect(self._on_rate_table_item_changed)
 
         main.addWidget(cam_box)
 
@@ -2154,6 +2197,7 @@ class AutoPLCFFCProcessTab(QWidget):
                 _apollo_critical(self, "Camera Profile Error", str(error))
             return False
 
+        self._invalidate_line_rate_calculation()
         self.loaded_camera_profile = profile
         self.loaded_camera_profile_path = str(path)
         self.loaded_sku_name = sku
@@ -2175,6 +2219,116 @@ class AutoPLCFFCProcessTab(QWidget):
                 f"Loaded camera profile for SKU: {sku}\n\n{path}",
             )
         return True
+
+    # -----------------------------------------------------
+    def _invalidate_line_rate_calculation(self, *_):
+        self._calculated_line_rates = None
+        if hasattr(self, "line_rate_status"):
+            if getattr(self, "manual_2k_bypass_check", None) is not None and self.manual_2k_bypass_check.isChecked():
+                self.line_rate_status.setText(
+                    "2K manual mode: tyre specification/RPM calculation bypassed. "
+                    "Capture uses existing table Line Rate and Exposure values."
+                )
+            else:
+                self.line_rate_status.setText("Inputs or camera settings changed: calculate line rates again before capture.")
+
+    def _on_manual_2k_bypass_toggled(self, checked):
+        # Force fresh calculation after returning to auto (4K) mode.
+        self._invalidate_line_rate_calculation()
+        for control in (self.tyre_spec_edit, self.tyre_rpm_spin,
+                        self.tyre_resolution_spin, self.rate_calculate_btn,
+                        self.auto_exposure_limit_check):
+            control.setEnabled(not checked)
+
+
+    def _on_rate_table_item_changed(self, item):
+        # Editing exposure, width, pixel format or line rate invalidates the last result.
+        if item.column() in (3, 5, 7, 8):
+            self._invalidate_line_rate_calculation()
+
+    def calculate_and_populate_line_rates(self):
+        """Update per-role line rates and conditionally reduce exposure timings.
+
+        This edits only Capture table settings. Hardware writes remain the
+        existing camera runner's responsibility, with hardware validation needed.
+        """
+        try:
+            rates = calculate_station_rates(
+                self.tyre_spec_edit.text(),
+                self.tyre_rpm_spin.value(),
+                resolution_mm_line=self.tyre_resolution_spin.value(),
+            )
+            pending = []
+            warnings = []
+            adjustments = []
+            auto_exposure = self.auto_exposure_limit_check.isChecked()
+            for row in range(self.camera_table.rowCount()):
+                role = self._normalise_profile_role(self._cell_text(row, 0))
+                if role not in rates:
+                    continue
+                rate = rates[role]["line_rate_hz"]
+                width = int(float(self._cell_text(row, 3)))
+                if width <= 0:
+                    raise ValueError(f"{role}: camera width must be positive")
+                exposure = float(self._cell_text(row, 8))
+                pixel = self._cell_text(row, 5)
+                bytes_per_pixel = 2 if pixel == "Mono16" else 1
+                bandwidth_limit = 270e6 / (width * bytes_per_pixel)
+                sensor_limit = 130000 if width <= 2048 else 65000
+                if auto_exposure:
+                    suggested = recommend_exposure_us(rate, exposure, timing_margin=0.15)
+                else:
+                    if not (0 < exposure < float("inf")):
+                        raise ValueError(f"{role}: exposure must be a finite positive number")
+                    suggested = exposure
+                allowed = min(bandwidth_limit, 1e6 / suggested, sensor_limit)
+                pending.append((row, role, rate, suggested))
+                if suggested < exposure - 1e-6:
+                    adjustments.append(f"{role}: {exposure:g} -> {suggested:.3f} us")
+                if rate > allowed + 1e-6:
+                    warnings.append(
+                        f"{role}: {rate:,.0f} Hz requested, max estimated {allowed:,.0f} Hz "
+                        f"(exposure {suggested:g} us, width {width})."
+                    )
+            self.camera_table.blockSignals(True)
+            try:
+                for row, role, rate, exposure in pending:
+                    for col, value in ((7, str(rate)), (8, f"{exposure:.3f}")):
+                        item = self.camera_table.item(row, col)
+                        if item is None:
+                            item = QTableWidgetItem()
+                            item.setTextAlignment(Qt.AlignCenter)
+                            self.camera_table.setItem(row, col, item)
+                        item.setText(value)
+            finally:
+                self.camera_table.blockSignals(False)
+            self._calculated_line_rates = {
+                "tyre_specification": rates["_tyre"]["sku"],
+                "rpm": self.tyre_rpm_spin.value(),
+                "resolution_mm_line": self.tyre_resolution_spin.value(),
+                "values": {role: rate for _, role, rate, _ in pending},
+                "exposures": {role: exposure for _, role, _, exposure in pending},
+                "warnings": warnings,
+            }
+            if warnings:
+                self.line_rate_status.setText(
+                    "Calculated settings exceed estimated sensor/bandwidth/exposure constraints: "
+                    + " | ".join(warnings)
+                )
+                _apollo_warning(self, "Calculated line rates exceed camera limits", "\n".join(warnings) +
+                    "\n\nActual device node limits must also be checked. Adjust the settings and recalculate.")
+            else:
+                summary = "; ".join(adjustments) if adjustments else "All current exposures are compatible."
+                self.line_rate_status.setText(
+                    f"Calculated {rates['_tyre']['sku']} at {self.tyre_rpm_spin.value():g} RPM. "
+                    f"Exposure adjustments: {summary} "
+                    "Validate camera node readback and brightness before production capture."
+                )
+            return not warnings
+        except Exception as error:
+            self._invalidate_line_rate_calculation()
+            _apollo_warning(self, "Line rate calculation failed", str(error))
+            return False
 
     # -----------------------------------------------------
     def _set_camera_table_row(self, row, role, cfg):
@@ -2376,7 +2530,40 @@ class AutoPLCFFCProcessTab(QWidget):
     # -----------------------------------------------------
     def build_camera_configs_json(self):
         """Legacy physical-camera JSON for SOFTWARE/FREE fallback modes."""
+        # _table_role_configs() deliberately enforces the production .env camera
+        # wiring for PLC_SOFTWARE.  FREE and SOFTWARE are operator-controlled test
+        # modes: their physical serials MUST come from the visible Capture table.
+        # Do not change the authoritative PLC_SOFTWARE mapping here.
         role_configs = self._table_role_configs()
+        table_serials = {}
+        for row in range(self.camera_table.rowCount()):
+            role = self._normalise_profile_role(self._cell_text(row, 0))
+            if role in role_configs:
+                table_serials[role] = self._cell_text(row, 1).strip()
+
+        for role, cfg in role_configs.items():
+            if not cfg.get("enabled", True):
+                continue
+            serial = table_serials.get(role, "")
+            if not serial:
+                raise ValueError(f"Enabled {role} has no camera serial in the table.")
+            cfg["serial"] = serial
+
+        # Two different enabled station roles may share a physical camera only
+        # for the established BEAD/INNERWALL pair. Other duplicates are unsafe.
+        used_serials = {}
+        for role, cfg in role_configs.items():
+            if not cfg.get("enabled", True):
+                continue
+            serial = str(cfg["serial"])
+            previous = used_serials.get(serial)
+            if previous and {previous, role} != {"bead", "innerwall"}:
+                raise ValueError(
+                    f"Camera serial {serial} is assigned to both {previous} and {role}. "
+                    "Use a unique serial per physical camera."
+                )
+            used_serials[serial] = role
+
         physical = {}
         role_order = ["sidewall1", "sidewall2", "tread", "innerwall", "bead"]
         for role in role_order:
@@ -2393,7 +2580,11 @@ class AutoPLCFFCProcessTab(QWidget):
             if replace_physical:
                 physical[serial] = {
                     "enabled": True,
-                    "camera_name": "shared_inner_bead" if serial == self.shared_camera_serial else role,
+                    "camera_name": "shared_inner_bead" if role in ("bead", "innerwall") and any(
+                        str(other.get("serial", "")) == serial and other.get("enabled", True)
+                        for other_role, other in role_configs.items()
+                        if other_role in ("bead", "innerwall") and other_role != role
+                    ) else role,
                     "width": int(cfg.get("width", 4096)),
                     "camera_height": int(cfg.get("camera_height", cfg.get("height", 15000))),
                     "final_height": int(cfg.get("final_height", 60000)),
@@ -2439,8 +2630,9 @@ class AutoPLCFFCProcessTab(QWidget):
             "APOLLO_PACKET_SIZE": str(self.packet_size_spin.value()),
             "APOLLO_PACKET_DELAY": str(self.packet_delay_spin.value()),
             "APOLLO_PNG_COMPRESSION": str(self.png_compression_spin.value()),
+            "APOLLO_PRESERVE_SOURCE_BIT_DEPTH": "1" if self.output_bit_depth_combo.currentText().strip().startswith("Source") else "0",
             "APOLLO_SAVE_AS_8BIT": "1" if self.output_bit_depth_combo.currentText().strip() == "8-bit" else "0",
-            "APOLLO_SAVE_IMAGE_FORMAT": self.save_format_combo.currentText().strip().lower(),
+            "APOLLO_SAVE_IMAGE_FORMAT": normalise_image_format(self.save_format_combo.currentText()),
             "APOLLO_CAPTURE_BUILD_MODE": self.capture_build_mode_combo.currentText(),
             "APOLLO_TIME_CAPTURE_SEC": str(self.time_capture_sec_spin.value()),
             
@@ -2602,6 +2794,23 @@ class AutoPLCFFCProcessTab(QWidget):
             return
 
         mode = self.mode_combo.currentText().strip().upper()
+        manual_2k_bypass = self.manual_2k_bypass_check.isChecked()
+        if not manual_2k_bypass and self._calculated_line_rates is not None:
+            if self._calculated_line_rates.get("warnings"):
+                _apollo_warning(self, "Line rates exceed estimated limits",
+                    "Resolve the reported exposure/bandwidth limits and recalculate before capture.")
+                return
+            # Detect direct edits to the table after calculation.
+            for role, expected in self._calculated_line_rates["values"].items():
+                for row in range(self.camera_table.rowCount()):
+                    if self._normalise_profile_role(self._cell_text(row, 0)) == role:
+                        try:
+                            actual = float(self._cell_text(row, 7))
+                        except ValueError:
+                            actual = 0.0
+                        if abs(actual - expected) > 0.01:
+                            _apollo_warning(self, "Line rate changed", "Recalculate line rates before capture.")
+                            return
         script_path = self.script_path_edit.text().strip()
         save_dir = self.save_dir_edit.text().strip()
 
@@ -2627,6 +2836,37 @@ class AutoPLCFFCProcessTab(QWidget):
             script_path = str(validated_runner)
             self.script_path_edit.setText(script_path)
 
+        # For 4K/automatic mode enforce a fresh calculation in all capture modes.
+        # For checked 2K/manual mode preserve the values entered in the table.
+        # This remains after PLC's possible SKU profile reload.
+        if not manual_2k_bypass and self._calculated_line_rates is None:
+            _apollo_warning(self, "Calculate line rates", "Enter tyre specification and RPM, then click Calculate & Update Table before starting capture.")
+            return
+        if not manual_2k_bypass and self._calculated_line_rates.get("warnings"):
+            _apollo_warning(self, "Unsafe calculated line rates", "Resolve camera timing limitations and recalculate before capture.")
+            return
+        for row in ([] if manual_2k_bypass else range(self.camera_table.rowCount())):
+            role = self._normalise_profile_role(self._cell_text(row, 0))
+            if role not in self._calculated_line_rates["values"]:
+                continue
+            expected = self._calculated_line_rates["values"][role]
+            try:
+                actual = float(self._cell_text(row, 7))
+                exposure = float(self._cell_text(row, 8))
+                width = int(float(self._cell_text(row, 3)))
+                bpp = 2 if self._cell_text(row, 5) == "Mono16" else 1
+                cap = min(130000 if width <= 2048 else 65000,
+                          270e6 / (width * bpp),
+                          1e6 / exposure if exposure > 0 else float("inf"))
+            except (ValueError, ZeroDivisionError):
+                cap, actual = 0, 0
+            expected_exposure = self._calculated_line_rates.get("exposures", {}).get(role)
+            if (abs(actual - expected) > 0.01 or actual > cap or
+                    (expected_exposure is not None and abs(exposure - expected_exposure) > 0.01)):
+                _apollo_warning(self, "Recalculate line rates",
+                    f"{role} has changed or exceeds its estimated operating limit. Recalculate after adjusting settings.")
+                return
+
         if not script_path or not os.path.isfile(script_path):
             _apollo_warning(self, "Missing Script", f"Runner script not found:\n{script_path}")
             return
@@ -2638,6 +2878,8 @@ class AutoPLCFFCProcessTab(QWidget):
         os.makedirs(save_dir, exist_ok=True)
 
         self.terminal.clear()
+        if manual_2k_bypass:
+            self.append_terminal("[2K MANUAL] Tyre size/RPM calculation bypassed; using table camera settings.")
         self.append_terminal("=" * 80)
         self.append_terminal("Starting PLC Software + FFC capture...")
         self.append_terminal(f"Script: {script_path}")

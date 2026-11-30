@@ -132,15 +132,16 @@ OVERLAP_SHARED_REARM = True
 NUM_STREAM_BUFFERS = 16
 BUFFER_TIMEOUT_MS = 30000
 
-# Match Live inference lossless PNG compression.
+# PNG is retained only as an optional Capture-page compatibility format.
 PNG_COMPRESSION = 3
 
-# True  = save output PNG as 8-bit single-channel
-# False = save output PNG as 16-bit single-channel
+# Source-preserving mode is the default for TIFF+DEFLATE so camera samples are
+# not quantized between Mono8 and Mono16 during persistence.
+PRESERVE_SOURCE_BIT_DEPTH = True
 SAVE_AS_8BIT = True
 
-# png or bmp
-SAVE_IMAGE_FORMAT = "png"
+# Production Capture-page default. Supported values: tiff_deflate, png, bmp.
+SAVE_IMAGE_FORMAT = "tiff_deflate"
 # Keep this small because each 4K x 90000 image is large.
 SAVE_QUEUE_SIZE = 4
 
@@ -687,9 +688,13 @@ def save_uint16_png(path: Path, image: np.ndarray) -> bool:
         )
 
     if image.dtype not in (np.uint8, np.uint16):
-        image = image.astype(np.uint16)
+        raise RuntimeError(
+            f"Expected uint8/uint16 camera data for lossless save, got {image.dtype}"
+        )
 
-    if SAVE_AS_8BIT:
+    if PRESERVE_SOURCE_BIT_DEPTH:
+        save_img = image
+    elif SAVE_AS_8BIT:
         if image.dtype == np.uint8:
             save_img = image
         else:
@@ -698,7 +703,6 @@ def save_uint16_png(path: Path, image: np.ndarray) -> bool:
         if image.dtype == np.uint16:
             save_img = image
         else:
-            # Expand Mono8 across the full 16-bit range for a proper 16-bit file.
             save_img = image.astype(np.uint16) * 257
 
     log(
@@ -706,12 +710,14 @@ def save_uint16_png(path: Path, image: np.ndarray) -> bool:
         f"shape={save_img.shape} dtype={save_img.dtype} ndim={save_img.ndim}"
     )
 
-    extension = str(path.suffix).lower()
-    params = []
-    if extension == ".png":
-        params = [cv2.IMWRITE_PNG_COMPRESSION, PNG_COMPRESSION]
+    from src.COMMON.capture_image_io import write_capture_image
 
-    return bool(cv2.imwrite(str(path), save_img, params))
+    try:
+        write_capture_image(path, save_img, png_compression=PNG_COMPRESSION)
+        return True
+    except Exception as error:
+        log(f"[SAVE_ERROR] {path}: {error}")
+        return False
 
 
 # ============================================================
@@ -817,7 +823,8 @@ def save_worker() -> None:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             cycle_dir = Path(SAVE_DIR) / f"Cycle_{int(image_index)}" / role_name
 
-            extension = ".bmp" if str(SAVE_IMAGE_FORMAT).lower() == "bmp" else ".png"
+            from src.COMMON.capture_image_io import image_extension
+            extension = image_extension(SAVE_IMAGE_FORMAT)
             raw_path = cycle_dir / f"{role_name}_{serial}_Cycle_{int(image_index)}_{ts}_raw{extension}"
             corrected_path = cycle_dir / f"{role_name}_{serial}_Cycle_{int(image_index)}_{ts}_ffc_corrected{extension}"
             gain_path = cycle_dir / "gain" / f"{role_name}_{serial}_Cycle_{int(image_index)}_{ts}_ffc_gain.npy"

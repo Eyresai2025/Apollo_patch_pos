@@ -1,0 +1,7 @@
+# Install only missing dependencies in the existing Apollo environment; no --upgrade.
+plyfile>=1.0
+# Existing Apollo requirements already include PyQt5, numpy, opencv-python, matplotlib,
+# psutil and ultralytics. Verify those imports; do not reinstall torch/CUDA for this patch.
+# Apollo Laser Measurement dependencies
+numpy==1.26.4
+plyfile==1.1.2

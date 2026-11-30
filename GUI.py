@@ -131,6 +131,10 @@ from src.UI.live_result_ui import (
     apply_tyre_result_to_gui,
 )
 from src.UI.apollo_ui_feedback import install_apollo_ui_feedback
+from src.UI.responsive_ui import (
+    ActivePageStack, ElidedFooterLabel, ResponsiveHeader,
+    scroll_container, scrollable_page_stack,
+)
 from src.UI.gui_helpers import (
     get_available_sku_names,
     ThreadManager,
@@ -343,7 +347,7 @@ logger.info(
 
 _local_inspection_input = env_vars.get(
     "LOCAL_INSPECTION_INPUT",
-    str(app_config.paths.media_root / "raw images" / "1.png"),
+    str(app_config.paths.media_root / "raw images"),
 )
 _local_inspection_path = Path(str(_local_inspection_input).strip().strip('"').strip("'"))
 if not _local_inspection_path.is_absolute():
@@ -378,12 +382,22 @@ logger.info(f"Using device: {device}")
 
 MEDIA_ROOT_INIT_ERROR = False
 RAW_IMAGE_DIR = os.path.join(MEDIA_PATH, "raw images")
+
+def _resolve_startup_image_path(stem: str) -> str:
+    # Local/DEPLOYMENT=False supports the same TIFF inputs as production.
+    # Prefer TIFF+DEFLATE files, while retaining older PNG/JPEG/BMP datasets.
+    for extension in (".tiff", ".tif", ".png", ".jpg", ".jpeg", ".bmp"):
+        candidate = os.path.join(RAW_IMAGE_DIR, f"{stem}{extension}")
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.join(RAW_IMAGE_DIR, f"{stem}.tiff")
+
 STARTUP_IMAGE_PATHS = [
-    os.path.join(RAW_IMAGE_DIR, "1.png"),
-    os.path.join(RAW_IMAGE_DIR, "2.png"),
-    os.path.join(RAW_IMAGE_DIR, "3.png"),
-    os.path.join(RAW_IMAGE_DIR, "4.png"),
-    os.path.join(RAW_IMAGE_DIR, "5.png"),
+    _resolve_startup_image_path("1"),
+    _resolve_startup_image_path("2"),
+    _resolve_startup_image_path("3"),
+    _resolve_startup_image_path("4"),
+    _resolve_startup_image_path("5"),
 ]
 
 BAR_CODE_DIR = os.path.join(MEDIA_PATH, "barcode_images")
@@ -659,13 +673,9 @@ class MainWindow(QMainWindow):
         self.copy_padded_text = self.copy_full_text
         self.copy_index = 0
 
-        self.copyright_label = QLabel(self.copy_full_text)
+        self.copyright_label = ElidedFooterLabel(self.copy_full_text)
         self.copyright_label.setObjectName("copyrightFooterLabel")
         self.copyright_label.setAlignment(Qt.AlignCenter)
-        self.copyright_label.setSizePolicy(
-            QSizePolicy.Expanding,
-            QSizePolicy.Preferred,
-        )
         self.copyright_label.setStyleSheet("""
             QLabel#copyrightFooterLabel {
                 color: #667085;
@@ -677,7 +687,7 @@ class MainWindow(QMainWindow):
 
         # Permanent widgets remain visible even while statusBar().showMessage()
         # displays cycle, preload, PLC, or error messages on the left.
-        status_bar.addPermanentWidget(self.copyright_label, 1)
+        status_bar.addPermanentWidget(self.copyright_label, 0)
     
     def _ensure_button_tooltip(self, button) -> None:
         """Apply a fallback tooltip only when the page did not define one."""
@@ -1030,6 +1040,25 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logger.error(f"Error displaying images: {e}")
     
+    @permission_required(Permission.ROI_MEASURE)
+    def open_inference_page(self):
+        """Open embedded Inference / Defect LB workspace."""
+        try:
+            from src.models.apollo_inference.inference_page import InferencePage
+            if getattr(self, 'apollo_inference_page', None) is None:
+                self.apollo_inference_page = InferencePage(
+                    media_root=MEDIA_PATH,
+                    sku_provider=lambda: getattr(self, 'selected_live_sku', ''),
+                    parent=self,
+                )
+                self.content_stack.addWidget(self.apollo_inference_page)
+            self.apollo_inference_page.refresh_skus()
+            self.content_stack.setCurrentWidget(self.apollo_inference_page)
+            if self.back_btn:
+                self.back_btn.setVisible(True)
+        except Exception as error:
+            QMessageBox.critical(self, 'Inference Page Error', str(error))
+
     @permission_required(Permission.ROI_MEASURE)
     def open_roi_measurement_tool(self):
         """
@@ -2417,9 +2446,9 @@ class MainWindow(QMainWindow):
     
     def setup_header_bar(self, parent_layout):
         """Build the modern header with compact status chips and icon buttons."""
-        header_frame = QFrame()
+        header_frame = ResponsiveHeader(spacing=max(6, self.s(8)))
         header_frame.setObjectName("ModernHeader")
-        header_frame.setFixedHeight(max(self.s(54), 50))
+        self.responsive_header = header_frame
         header_frame.setStyleSheet("""
             QFrame#ModernHeader {
                 background: #FFFFFF;
@@ -2428,9 +2457,8 @@ class MainWindow(QMainWindow):
             }
         """)
 
-        h = QHBoxLayout(header_frame)
-        h.setContentsMargins(self.s(14), self.s(6), self.s(12), self.s(6))
-        h.setSpacing(self.s(8))
+        h = header_frame.flow
+        h.setContentsMargins(max(8, self.s(14)), max(5, self.s(6)), max(8, self.s(12)), max(5, self.s(6)))
 
         def load_header_icon(file_name, size=16):
             icon_path = os.path.join(RESOURCE_MEDIA_PATH, "img", file_name)
@@ -2472,11 +2500,9 @@ class MainWindow(QMainWindow):
             os.path.join(RESOURCE_MEDIA_PATH, "img", "clock.png")
         )
         h.addWidget(date_box)
-        h.addSpacing(self.s(4))
         h.addWidget(time_box)
 
         # Clear visual separation between time and machine-status chips.
-        h.addSpacing(self.s(22))
 
         self.alarm_indicator_btn = QToolButton()
         self.alarm_indicator_btn.setText("Alarm 0")
@@ -2495,11 +2521,10 @@ class MainWindow(QMainWindow):
             QToolButton:hover { background:#FFEDD5; }
         """)
         h.addWidget(self.alarm_indicator_btn)
-        h.addSpacing(self.s(6))
 
         self.live_system_status_label = QLabel("System Not Ready")
         self.live_system_status_label.setAlignment(Qt.AlignCenter)
-        self.live_system_status_label.setFixedHeight(max(self.s(29), 27))
+        self.live_system_status_label.setMinimumHeight(max(self.s(29), 27))
         self.live_system_status_label.setStyleSheet("""
             QLabel {
                 padding:0 11px; background:#FEF2F2; color:#B91C1C;
@@ -2508,11 +2533,10 @@ class MainWindow(QMainWindow):
             }
         """)
         h.addWidget(self.live_system_status_label)
-        h.addSpacing(self.s(6))
 
         self.mode_indicator_label = QLabel("Mode Unknown")
         self.mode_indicator_label.setAlignment(Qt.AlignCenter)
-        self.mode_indicator_label.setFixedHeight(max(self.s(29), 27))
+        self.mode_indicator_label.setMinimumHeight(max(self.s(29), 27))
         self.mode_indicator_label.setStyleSheet("""
             QLabel {
                 padding:0 11px; background:#F3F4F6; color:#4B5563;
@@ -2521,7 +2545,6 @@ class MainWindow(QMainWindow):
             }
         """)
         h.addWidget(self.mode_indicator_label)
-        h.addStretch(1)
 
         self.back_btn = QToolButton()
         self.back_btn.setText("Back to Live")
@@ -2642,7 +2665,7 @@ class MainWindow(QMainWindow):
         # ============================================================
         # PROFILE BUTTON
         # ============================================================
-        self.profile_button = QPushButton(compact_name)
+        self.profile_button = QPushButton(compact_name if len(compact_name) <= 18 else compact_name[:17] + "…")
 
         profile_icon_path = os.path.join(
             MEDIA_PATH,
@@ -3241,7 +3264,8 @@ class MainWindow(QMainWindow):
     def setup_sidebar(self, main_layout):
         sidebar = QFrame()
         sidebar.setObjectName("NavigationRail")
-        sidebar.setFixedWidth(max(self.s(205), 195))
+        # Final width is calculated after navigation content is created.
+        sidebar.setMinimumWidth(195)
         sidebar.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         sidebar.setStyleSheet("""
             QFrame#NavigationRail {
@@ -3283,9 +3307,15 @@ class MainWindow(QMainWindow):
             }
         """)
 
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(self.s(10), self.s(10), self.s(10), self.s(10))
-        sidebar_layout.setSpacing(self.s(4))
+        rail_layout = QVBoxLayout(sidebar)
+        rail_layout.setContentsMargins(5, 8, 5, 8)
+        rail_layout.setSpacing(0)
+        rail_content = QWidget()
+        rail_content.setObjectName("NavigationRailContent")
+        rail_content.setStyleSheet("QWidget#NavigationRailContent { background: transparent; }")
+        sidebar_layout = QVBoxLayout(rail_content)
+        sidebar_layout.setContentsMargins(max(5, self.s(5)), 0, max(5, self.s(5)), 0)
+        sidebar_layout.setSpacing(max(3, self.s(4)))
 
         logo_label = QLabel()
         logo_pixmap = QPixmap(
@@ -3312,13 +3342,13 @@ class MainWindow(QMainWindow):
             ("Axis Status", "motor.png", self.open_axis_status_page, Permission.AXIS_VIEW),
             ("Run New SKU", "run_new_sku.png", self.run_new_sku, Permission.SKU_MANAGE),
             ("Recipe Management", "recipe.png", self.open_recipe_management_page, Permission.RECIPE_MANAGE),
-            ("Repeatability", "repeatability.png", self.open_repeatability_page, Permission.REPEATABILITY_RUN),
+            ("Laser Measurement", "repeatability.png", self.open_repeatability_page, Permission.REPEATABILITY_RUN),
             ("OSC Page", "action_code_plan.png", self.open_action_code_plan, Permission.OSC_MANAGE),
             ("Dashboard", "dashboard.png", self.open_dashboard, Permission.DASHBOARD_VIEW),
             ("Inspection History", "history.png", self.open_inspection_history_page, Permission.INSPECTION_HISTORY_VIEW),
             ("Data Recall", "history.png", self.open_barcode_recall_page, Permission.INSPECTION_HISTORY_VIEW),
             ("Annotation Tool", "annotation_tool.png", self.open_annotation_tool, Permission.ANNOTATION_USE),
-            ("ROI Measure", "cam.png", self.open_roi_measurement_tool, Permission.ROI_MEASURE),
+            ("Inference", "cam.png", self.open_inference_page, Permission.ROI_MEASURE),
             ("User Management", "User.png", self.open_user_management_page, Permission.USER_MANAGE),
         ]
 
@@ -3353,13 +3383,13 @@ class MainWindow(QMainWindow):
                 "Axis Status": "View PLC axis, servo and motion status.",
                 "Run New SKU": "Start the guided New SKU capture and preparation workflow.",
                 "Recipe Management": "Create, review and manage PLC-to-SKU recipe mappings.",
-                "Repeatability": "Run repeatability captures and comparison checks.",
+                "Laser Measurement": "Run laser measurement captures and comparison checks.",
                 "OSC Page": "Open the action-code and OSC management page.",
                 "Dashboard": "Open production and inspection summary dashboards.",
                 "Inspection History": "Review completed inspections and traceability records.",
                 "Data Recall": "Recall all input, output, laser and timing data using a tyre barcode.",
                 "Annotation Tool": "Open the image annotation workspace.",
-                "ROI Measure": "Open the ROI pixel-to-millimetre measurement tool.",
+                "Inference": "Run SKU-specific YOLO inference and Defect LB measurement.",
                 "User Management": "Manage Apollo users, roles and permissions.",
             }
             btn.setToolTip(sidebar_tooltips.get(text, f"Open the {text} page."))
@@ -3437,6 +3467,34 @@ class MainWindow(QMainWindow):
         bottom_logo.setMinimumHeight(self.s(68))
         sidebar_layout.addWidget(bottom_logo)
 
+        self.sidebar_scroll = scroll_container(rail_content, "ApolloNavigationScroll")
+        self.sidebar_scroll.setStyleSheet("""
+            QScrollArea#ApolloNavigationScroll, QWidget#qt_scrollarea_viewport {
+                background: transparent; border: none;
+            }
+            QScrollArea#ApolloNavigationScroll QScrollBar:vertical {
+                background: transparent; width: 9px; margin: 0;
+            }
+            QScrollArea#ApolloNavigationScroll QScrollBar::handle:vertical {
+                background: #AD8FCF; border-radius: 4px; min-height: 25px;
+            }
+            QScrollArea#ApolloNavigationScroll QScrollBar::add-line:vertical,
+            QScrollArea#ApolloNavigationScroll QScrollBar::sub-line:vertical {
+                height: 0;
+            }
+            QScrollArea#ApolloNavigationScroll QScrollBar::add-page:vertical,
+            QScrollArea#ApolloNavigationScroll QScrollBar::sub-page:vertical {
+                background: transparent;
+            }
+        """)
+        self.sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        rail_layout.addWidget(self.sidebar_scroll, 1)
+        # Reserve scrollbar space even when the rail is not currently scrolling.
+        rail_content.ensurePolished()
+        sidebar_layout.activate()
+        nav_width = max(205, self.s(205), rail_content.minimumSizeHint().width() + 24)
+        sidebar.setFixedWidth(nav_width)
+        self.navigation_rail = sidebar
         main_layout.addWidget(sidebar)
 
         if live_button is not None:
@@ -3454,7 +3512,7 @@ class MainWindow(QMainWindow):
             button.update()
 
     def setup_main_content(self, main_layout):
-        self.content_stack = QStackedWidget()
+        self.content_stack = ActivePageStack()
         self.content_stack.currentChanged.connect(self._on_content_stack_changed)
         dashboard_widget = QWidget()
         dashboard_widget.setStyleSheet("background-color: #F3F5F9;")
@@ -3815,7 +3873,8 @@ class MainWindow(QMainWindow):
         )
         self.content_stack.addWidget(self.test_mode_page)
         
-        main_layout.addWidget(self.content_stack, 4)
+        self.content_scroll = scrollable_page_stack(self.content_stack)
+        main_layout.addWidget(self.content_scroll, 4)
     
     def darken_color(self, color):
         if color.startswith('#'):
@@ -4719,6 +4778,9 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
+    # Qt5 high-DPI settings must be applied before constructing QApplication.
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 

@@ -1,11 +1,8 @@
-"""Professional New SKU PatchCore training page.
+"""Version-aware New SKU model-training page.
 
-Training routes
----------------
-* Sidewall 1 and Sidewall 2 use the supplied sidewall R-crop pipeline.
-* Tread, Inner Side and Bead reuse the supplied paired-view offset pipeline;
-  each role has its own target input, output model and saved result.
-* Cloud Training is intentionally UI-only for now.
+Version 1 keeps the existing PatchCore patch-only training unchanged.
+Version 2 uses the supplied DINOv2 full-memory-bank builder and exposes only
+``tile_size`` in the Training Settings row.
 """
 
 from __future__ import annotations
@@ -19,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal  # type: ignore
-from PyQt5.QtGui import QFont  # type: ignore
+from PyQt5.QtGui import QFont, QPainter, QPen, QColor  # type: ignore
 from PyQt5.QtWidgets import (  # type: ignore
     QCheckBox,
     QComboBox,
@@ -40,11 +37,10 @@ from PyQt5.QtWidgets import (  # type: ignore
     QWidget,
 )
 
-from .training_service import LocalTrainingWorker, FiveSideTrainingWorker
-from src.COMMON.new_sku_capture_paths import (
-    resolve_paired_role_folders,
-    resolve_role_folder,
-)
+from .training_service import FiveSideTrainingWorker, LocalTrainingWorker
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
 
 def _safe_name(value: str) -> str:
@@ -56,13 +52,27 @@ def _safe_name(value: str) -> str:
     return text or "unknown_sku"
 
 
-class RoleTrainingRow(QFrame):
-    """Compact clickable role selector with one status indicator.
 
-    Training is started only from the main action button. Keeping the sidebar
-    as a selector avoids presenting two different Train buttons for the same
-    inspection view.
-    """
+
+class ApolloVersionCombo(QComboBox):
+    """Version selector with a visible, consistently rendered dropdown chevron."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor("#6D2FA0"), 2.1)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        x = self.width() - 17
+        y = self.height() // 2
+        painter.drawLine(x - 5, y - 2, x, y + 3)
+        painter.drawLine(x, y + 3, x + 5, y - 2)
+        painter.end()
+
+class RoleTrainingRow(QFrame):
+    """Compact clickable inspection-side selector."""
 
     selected = pyqtSignal(str)
 
@@ -70,7 +80,6 @@ class RoleTrainingRow(QFrame):
         super().__init__(parent)
         self.role = role
         self.display_name = display_name
-        self.pipeline_name = pipeline_name
         self._active = False
         self._state = "waiting"
 
@@ -90,7 +99,6 @@ class RoleTrainingRow(QFrame):
         self.title_label = QLabel(display_name)
         self.pipeline_label = QLabel(pipeline_name)
         self.pipeline_label.setToolTip(pipeline_name)
-
         text_layout.addWidget(self.title_label)
         text_layout.addWidget(self.pipeline_label)
         layout.addLayout(text_layout, 1)
@@ -99,7 +107,6 @@ class RoleTrainingRow(QFrame):
         self.status_label.setAlignment(Qt.AlignCenter)
         self.status_label.setFixedSize(82, 24)
         layout.addWidget(self.status_label, 0, Qt.AlignVCenter)
-
         self.refresh_style()
 
     def mousePressEvent(self, event) -> None:
@@ -116,9 +123,11 @@ class RoleTrainingRow(QFrame):
         self.status_label.setText(text)
         self.refresh_style()
 
+    def set_pipeline_text(self, text: str) -> None:
+        self.pipeline_label.setText(text)
+        self.pipeline_label.setToolTip(text)
+
     def set_training_enabled(self, enabled: bool) -> None:
-        # Retain the existing page API. This now controls role selection only;
-        # training itself is started by the single main action button.
         self.setEnabled(enabled)
 
     def refresh_style(self) -> None:
@@ -136,22 +145,17 @@ class RoleTrainingRow(QFrame):
         self.setStyleSheet(
             f"""
             QFrame#TrainingRoleRow {{
-                background:{bg};
-                border:1px solid {border};
-                border-radius:10px;
+                background:{bg}; border:1px solid {border}; border-radius:10px;
             }}
             QFrame#TrainingRoleRow:hover {{
-                border:1px solid #8b53b4;
-                background:#f8f3fc;
+                border:1px solid #8b53b4; background:#f8f3fc;
             }}
             QFrame#TrainingRoleRow:disabled {{
-                background:#f3f0f5;
-                border:1px solid #e5dfea;
+                background:#f3f0f5; border:1px solid #e5dfea;
             }}
             QLabel {{ background:transparent; border:none; }}
             """
         )
-
         self.title_label.setStyleSheet(
             "font:700 10pt 'Segoe UI'; color:#571c86; background:transparent; border:none;"
         )
@@ -173,10 +177,11 @@ class RoleTrainingRow(QFrame):
 
 
 class NewSKUTrainingPage(QWidget):
-    """Per-view local PatchCore training configuration and execution page."""
+    """Per-view local training page with V1/V2 selection."""
 
     trainingSaved = pyqtSignal(str, dict)
     continueRequested = pyqtSignal()
+    retrainRequested = pyqtSignal(str, dict)
 
     ROLE_INFO = {
         "sidewall1": "Sidewall 1",
@@ -185,8 +190,26 @@ class NewSKUTrainingPage(QWidget):
         "tread": "Tread",
         "bead": "Bead",
     }
-    SIDEWALL_ROLES = {"sidewall1", "sidewall2"}
-    MULTIVIEW_ROLES = {"innerwall", "tread", "bead"}
+    ROLE_ORDER = ("sidewall1", "sidewall2", "tread", "innerwall", "bead")
+
+    VERSION_INFO = {
+        "v1": {
+            "display": "Version 1 - PatchCore",
+            "sidebar": "PatchCore V1",
+            "badge": "VERSION 1 · PATCHCORE",
+        },
+        "v2": {
+            "display": "Version 2 - DINOv2",
+            "sidebar": "DINOv2 memory bank",
+            "badge": "VERSION 2 · DINOV2",
+        },
+        "v4": {"display": "Version 4 - ResNet34", "sidebar": "ResNet34 V4", "badge": "VERSION 4 · RESNET34"},
+        "v3": {
+            "display": "Version 3 - SubPatch",
+            "sidebar": "SubPatch V3",
+            "badge": "VERSION 3 · SUBPATCH",
+        },
+    }
 
     def __init__(
         self,
@@ -202,11 +225,14 @@ class NewSKUTrainingPage(QWidget):
         self.media_path = Path(media_path).expanduser().resolve()
         self.project_root = Path(project_root).expanduser().resolve()
         self.sku_name_provider = sku_name_provider
+
+        # Kept in the constructor for API compatibility with new_sku_page.py.
         self.camera_serials = dict(camera_serials or {})
         self.template_assets_provider = template_assets_provider
         self.offset_assets_provider = offset_assets_provider
 
         self.active_role = "sidewall1"
+        self.training_version = "v1"
         self._context_sku = ""
         self.worker: Optional[QThread] = None
         self.running_role: Optional[str] = None
@@ -215,10 +241,7 @@ class NewSKUTrainingPage(QWidget):
         self.states: Dict[str, Dict[str, Any]] = {
             role: self._empty_state(role) for role in self.ROLE_INFO
         }
-
         self.role_rows: Dict[str, RoleTrainingRow] = {}
-        self.path_edits: Dict[str, QLineEdit] = {}
-        self.path_rows: Dict[str, tuple[QLabel, QLineEdit, QPushButton]] = {}
 
         self._build_ui()
         self.refresh_context()
@@ -237,6 +260,24 @@ class NewSKUTrainingPage(QWidget):
             except Exception:
                 pass
         return "unknown_sku"
+
+    @staticmethod
+    def _v2_side_name(role: str) -> str:
+        return "inner" if role == "innerwall" else role
+
+    def _result_key(self, version: Optional[str] = None) -> str:
+        return f"result_{version or self.training_version}"
+
+    def _output_key(self, version: Optional[str] = None) -> str:
+        return f"out_path_{version or self.training_version}"
+
+    def _result_for(self, role: str, version: Optional[str] = None) -> Dict[str, Any]:
+        return dict(self.states[role].get(self._result_key(version)) or {})
+
+    def _set_result_for(self, role: str, version: str, result: Dict[str, Any]) -> None:
+        self.states[role][self._result_key(version)] = dict(result or {})
+        if result.get("model_path"):
+            self.states[role]["last_result_version"] = version
 
     def _make_button(self, text: str, variant: str = "secondary") -> QPushButton:
         button = QPushButton(text)
@@ -276,9 +317,8 @@ class NewSKUTrainingPage(QWidget):
         title = QLabel("PatchCore Model Training")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Configure and train one model for each inspection view. Sidewall 1 and 2 use the "
-            "same R-crop pipeline; Inner Side, Tread and Bead use the paired-view pipeline with "
-            "different target inputs."
+            "Train one anomaly model for each inspection view. Version 1 keeps the existing "
+            "PatchCore pipeline; Version 2 builds the DINOv2 full GOOD-memory bank."
         )
         subtitle.setObjectName("PageSubTitle")
         subtitle.setWordWrap(True)
@@ -306,10 +346,7 @@ class NewSKUTrainingPage(QWidget):
         side_layout.addWidget(side_title)
 
         for role, display in self.ROLE_INFO.items():
-            pipeline_label = (
-                "Patch-only training"
-            )
-            row = RoleTrainingRow(role, display, pipeline_label, self)
+            row = RoleTrainingRow(role, display, "PatchCore V1", self)
             row.selected.connect(self.set_active_role)
             self.role_rows[role] = row
             side_layout.addWidget(row)
@@ -327,7 +364,68 @@ class NewSKUTrainingPage(QWidget):
         self.active_title.setObjectName("SectionTitle")
         role_header.addWidget(self.active_title)
         role_header.addStretch(1)
-        self.pipeline_badge = QLabel("SIDEWALL PIPELINE")
+
+        version_label = QLabel("Training Version")
+        version_label.setStyleSheet(
+            "font:700 8.5pt 'Segoe UI'; color:#6b5e78; border:none;"
+        )
+        role_header.addWidget(version_label)
+
+        self.version_combo = ApolloVersionCombo()
+        self.version_combo.setObjectName("ApolloTrainingVersionSelector")
+        self.version_combo.addItem(self.VERSION_INFO["v1"]["display"], "v1")
+        self.version_combo.addItem(self.VERSION_INFO["v2"]["display"], "v2")
+        self.version_combo.addItem(self.VERSION_INFO["v3"]["display"], "v3")
+        self.version_combo.addItem(self.VERSION_INFO["v4"]["display"], "v4")
+        self.version_combo.setFixedHeight(36)
+        self.version_combo.setMinimumWidth(210)
+        self.version_combo.setCursor(Qt.PointingHandCursor)
+        self.version_combo.setToolTip("Choose Version 1 PatchCore, Version 2 DINOv2, or Version 3 SubPatch")
+        self.version_combo.setStyleSheet("""
+            QComboBox#ApolloTrainingVersionSelector {
+                background-color: #FFFFFF;
+                color: #3D2452;
+                border: 1px solid #BDA1D7;
+                border-radius: 9px;
+                padding: 0px 39px 0px 12px;
+                font: 600 10pt 'Segoe UI';
+            }
+            QComboBox#ApolloTrainingVersionSelector:hover {
+                background-color: #FCF9FF;
+                border: 1px solid #853FC3;
+            }
+            QComboBox#ApolloTrainingVersionSelector:focus {
+                border: 2px solid #6D2FA0;
+            }
+            QComboBox#ApolloTrainingVersionSelector::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 33px;
+                border-left: 1px solid #E8DDEE;
+                border-top-right-radius: 8px;
+                border-bottom-right-radius: 8px;
+                background: #F5EEFA;
+            }
+            QComboBox#ApolloTrainingVersionSelector::down-arrow {
+                image: none;
+                width: 0px;
+                height: 0px;
+            }
+            QComboBox#ApolloTrainingVersionSelector QAbstractItemView {
+                background: #FFFFFF;
+                color: #3D2452;
+                border: 1px solid #CDB4E1;
+                selection-background-color: #F1E6FA;
+                selection-color: #52217B;
+                outline: 0;
+                padding: 5px;
+                font: 10pt 'Segoe UI';
+            }
+        """)
+        self.version_combo.currentIndexChanged.connect(self._on_version_changed)
+        role_header.addWidget(self.version_combo)
+
+        self.pipeline_badge = QLabel(self.VERSION_INFO["v1"]["badge"])
         self.pipeline_badge.setAlignment(Qt.AlignCenter)
         self.pipeline_badge.setFixedHeight(26)
         self.pipeline_badge.setStyleSheet(
@@ -346,61 +444,87 @@ class NewSKUTrainingPage(QWidget):
         self.config_grid.setHorizontalSpacing(10)
         self.config_grid.setVerticalSpacing(8)
 
-        self._add_path_row(0, "raw_train_folder", "Augmented Patch Folder", "folder")
-        self._add_path_row(1, "sidewall_input", "Anchor Sidewall Input", "folder")
-        self._add_path_row(2, "target_input", "GOOD Target Image Folder", "folder")
-        self._add_path_row(3, "r_template_path", "R Template", "image")
-        self._add_path_row(4, "r_recipe_path", "Fast R Recipe JSON", "json")
-        self._add_path_row(5, "calibration_json_path", "Calibration JSON", "json")
-        self._add_path_row(6, "out_path", "Output Model", "save_model")
+        patch_label = QLabel("Augmented Patch Folder")
+        patch_label.setStyleSheet("font:700 9pt 'Segoe UI'; color:#571c86; border:none;")
+        self.patch_folder_edit = QLineEdit()
+        self.patch_folder_edit.setReadOnly(True)
+        self.patch_folder_edit.setMinimumHeight(34)
+        self.patch_browse_button = self._make_button("Browse", "secondary")
+        self.patch_browse_button.setFixedWidth(94)
+        self.patch_browse_button.clicked.connect(self._browse_patch_folder)
+        self.config_grid.addWidget(patch_label, 0, 0)
+        self.config_grid.addWidget(self.patch_folder_edit, 0, 1)
+        self.config_grid.addWidget(self.patch_browse_button, 0, 2)
 
-        anchor_label = QLabel("Anchor Sidewall")
-        anchor_label.setStyleSheet("font:700 9pt 'Segoe UI'; color:#571c86; border:none;")
-        self.anchor_combo = QComboBox()
-        self.anchor_combo.addItem("Sidewall 1", "sidewall1")
-        self.anchor_combo.addItem("Sidewall 2", "sidewall2")
-        self.anchor_combo.setFixedHeight(34)
-        self.anchor_combo.currentIndexChanged.connect(self._on_anchor_changed)
-        self.config_grid.addWidget(anchor_label, 7, 0)
-        self.config_grid.addWidget(self.anchor_combo, 7, 1, 1, 2)
-        self.anchor_widgets = (anchor_label, self.anchor_combo)
+        output_label = QLabel("Output Model")
+        output_label.setStyleSheet("font:700 9pt 'Segoe UI'; color:#571c86; border:none;")
+        self.output_edit = QLineEdit()
+        self.output_edit.setReadOnly(True)
+        self.output_edit.setMinimumHeight(34)
+        self.output_browse_button = self._make_button("Browse", "secondary")
+        self.output_browse_button.setFixedWidth(94)
+        self.output_browse_button.clicked.connect(self._browse_output_model)
+        self.config_grid.addWidget(output_label, 1, 0)
+        self.config_grid.addWidget(self.output_edit, 1, 1)
+        self.config_grid.addWidget(self.output_browse_button, 1, 2)
 
         settings_label = QLabel("Training Settings")
         settings_label.setStyleSheet("font:700 9pt 'Segoe UI'; color:#571c86; border:none;")
+        self.config_grid.addWidget(settings_label, 2, 0)
+
+        self.v1_settings_widget = QWidget()
+        v1_row = QHBoxLayout(self.v1_settings_widget)
+        v1_row.setContentsMargins(0, 0, 0, 0)
+        v1_row.setSpacing(8)
+
         self.coreset_spin = QDoubleSpinBox()
         self.coreset_spin.setRange(1.0, 100.0)
         self.coreset_spin.setDecimals(1)
         self.coreset_spin.setSuffix(" % coreset")
         self.coreset_spin.setValue(10.0)
         self.coreset_spin.valueChanged.connect(self._store_widget_values)
+        v1_row.addWidget(self.coreset_spin)
 
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 128)
         self.batch_spin.setValue(32)
         self.batch_spin.setPrefix("Batch ")
         self.batch_spin.valueChanged.connect(self._store_widget_values)
+        v1_row.addWidget(self.batch_spin)
 
         self.worker_spin = QSpinBox()
         self.worker_spin.setRange(0, max(1, os.cpu_count() or 1))
-        self.worker_spin.setValue(min(4, os.cpu_count() or 1))
+        self.worker_spin.setValue(0)
         self.worker_spin.setPrefix("Workers ")
         self.worker_spin.valueChanged.connect(self._store_widget_values)
+        v1_row.addWidget(self.worker_spin)
 
-        self.keep_patches_check = QCheckBox("Search patch images recursively")
-        self.keep_patches_check.setToolTip(
-            "Search all subfolders inside the selected augmented patch folder."
+        self.recursive_check = QCheckBox("Search patch images recursively")
+        self.recursive_check.setChecked(True)
+        self.recursive_check.stateChanged.connect(self._store_widget_values)
+        v1_row.addWidget(self.recursive_check)
+        v1_row.addStretch(1)
+
+        self.v2_settings_widget = QWidget()
+        v2_row = QHBoxLayout(self.v2_settings_widget)
+        v2_row.setContentsMargins(0, 0, 0, 0)
+        v2_row.setSpacing(8)
+
+        self.tile_size_spin = QSpinBox()
+        self.tile_size_spin.setRange(14, 4096)
+        self.tile_size_spin.setSingleStep(14)
+        self.tile_size_spin.setValue(672)
+        self.tile_size_spin.setPrefix("Tile Size ")
+        self.tile_size_spin.valueChanged.connect(self._store_widget_values)
+        self.tile_size_spin.setToolTip(
+            "Version 2 expects every patch image to be exactly tile_size × tile_size. "
+            "The value must be divisible by the DINOv2 patch size 14."
         )
-        self.keep_patches_check.stateChanged.connect(self._store_widget_values)
+        v2_row.addWidget(self.tile_size_spin)
+        v2_row.addStretch(1)
 
-        settings_row = QHBoxLayout()
-        settings_row.setSpacing(8)
-        settings_row.addWidget(self.coreset_spin)
-        settings_row.addWidget(self.batch_spin)
-        settings_row.addWidget(self.worker_spin)
-        settings_row.addWidget(self.keep_patches_check)
-        settings_row.addStretch(1)
-        self.config_grid.addWidget(settings_label, 8, 0)
-        self.config_grid.addLayout(settings_row, 8, 1, 1, 2)
+        self.config_grid.addWidget(self.v1_settings_widget, 2, 1, 1, 2)
+        self.config_grid.addWidget(self.v2_settings_widget, 2, 1, 1, 2)
         self.config_grid.setColumnStretch(1, 1)
         main_layout.addWidget(config_card)
 
@@ -419,15 +543,13 @@ class NewSKUTrainingPage(QWidget):
         )
         status_header.addWidget(self.status_title)
         status_header.addStretch(1)
+
         self.result_pill = QLabel("NOT TRAINED")
         self.result_pill.setAlignment(Qt.AlignCenter)
         self.result_pill.setFixedHeight(24)
-        self.result_pill.setStyleSheet(
-            "background:#f4eff8; color:#7a6e86; border-radius:12px; "
-            "padding:0 10px; font:700 8pt 'Segoe UI';"
-        )
         status_header.addWidget(self.result_pill)
         status_layout.addLayout(status_header)
+        self._set_result_pill("waiting", "NOT TRAINED")
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -442,10 +564,9 @@ class NewSKUTrainingPage(QWidget):
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setMaximumBlockCount(400)
+        self.log_box.setMaximumBlockCount(500)
         self.log_box.setFixedHeight(150)
-        mono = QFont("Consolas", 9)
-        self.log_box.setFont(mono)
+        self.log_box.setFont(QFont("Consolas", 9))
         self.log_box.setPlaceholderText("Training output will appear here...")
         self.log_box.setStyleSheet(
             "QPlainTextEdit { background:#fbfafc; color:#4d4656; border:1px solid #eee7f4; "
@@ -466,16 +587,24 @@ class NewSKUTrainingPage(QWidget):
         self.open_output_button = self._make_button("Open Output Folder", "secondary")
         self.open_output_button.clicked.connect(self.open_output_folder)
         action_row.addWidget(self.open_output_button)
-        action_row.addStretch(1)
-        self.train_all_button = self._make_button("Train All 5 Sides", "success")
-        self.train_all_button.setToolTip(
-            "Train all five PatchCore models directly from their augmented patch folders."
+
+        self.retrain_button = self._make_button("Retrain Model", "secondary")
+        self.retrain_button.setToolTip(
+            "Open the existing false-detection retraining workspace for the selected version and view."
         )
+        self.retrain_button.clicked.connect(self._request_retrain)
+        action_row.addWidget(self.retrain_button)
+
+        action_row.addStretch(1)
+
+        self.train_all_button = self._make_button("Train All 5 Sides", "success")
         self.train_all_button.clicked.connect(self.start_all_training)
         action_row.addWidget(self.train_all_button)
+
         self.local_train_button = self._make_button("Start Sidewall 1 Training", "primary")
         self.local_train_button.clicked.connect(self.start_active_training)
         action_row.addWidget(self.local_train_button)
+
         self.next_button = self._make_button("Next: Feature Threshold", "secondary")
         self.next_button.clicked.connect(self._request_continue)
         action_row.addWidget(self.next_button)
@@ -485,262 +614,195 @@ class NewSKUTrainingPage(QWidget):
         layout.addLayout(content, 1)
         root.addWidget(page_card, 1)
 
-    def _add_path_row(self, row: int, key: str, title: str, chooser_type: str) -> None:
-        label = QLabel(title)
-        label.setStyleSheet("font:700 9pt 'Segoe UI'; color:#571c86; border:none;")
-        edit = QLineEdit()
-        edit.setReadOnly(True)
-        edit.setMinimumHeight(34)
-        edit.setPlaceholderText(f"Select {title.lower()}")
-        button = self._make_button("Browse", "secondary")
-        button.setFixedWidth(94)
-        button.clicked.connect(lambda _checked=False, k=key, t=chooser_type: self._browse_path(k, t))
-        self.config_grid.addWidget(label, row, 0)
-        self.config_grid.addWidget(edit, row, 1)
-        self.config_grid.addWidget(button, row, 2)
-        self.path_edits[key] = edit
-        self.path_rows[key] = (label, edit, button)
-
-    def _set_path_row_visible(self, key: str, visible: bool) -> None:
-        for widget in self.path_rows[key]:
-            widget.setVisible(visible)
-
-    def _capture_folder(self, role: str) -> Path:
-        sku = self._current_sku_name()
-        serial = str(self.camera_serials.get(role, "") or "").strip()
-        return resolve_role_folder(
-            self.media_path,
-            sku,
-            role,
-            serial=serial,
-            prefer_good=True,
-            require_images=True,
+    def _set_result_pill(self, state: str, text: str) -> None:
+        styles = {
+            "waiting": ("#f4eff8", "#7a6e86"),
+            "running": ("#eaf3ff", "#246a9a"),
+            "done": ("#e8f6ed", "#26733a"),
+            "failed": ("#fff0ed", "#b43b2f"),
+            "partial": ("#fff8e8", "#8a6500"),
+        }
+        bg, fg = styles.get(state, styles["waiting"])
+        self.result_pill.setText(text)
+        self.result_pill.setStyleSheet(
+            f"background:{bg}; color:{fg}; border-radius:12px; "
+            "padding:0 10px; font:700 8pt 'Segoe UI';"
         )
 
-    def _paired_capture_folders(self, anchor_role: str, target_role: str) -> tuple[Path, Path]:
-        sku = self._current_sku_name()
-        anchor_serial = str(self.camera_serials.get(anchor_role, "") or "").strip()
-        target_serial = str(self.camera_serials.get(target_role, "") or "").strip()
-        sidewall, target, _cycle = resolve_paired_role_folders(
-            self.media_path,
-            sku,
-            anchor_role,
-            target_role,
-            anchor_serial=anchor_serial,
-            target_serial=target_serial,
-            prefer_good=True,
-            require_images=True,
-        )
-        return sidewall, target
-
-    def _default_template(self, role: str) -> str:
-        if role not in self.SIDEWALL_ROLES:
-            return ""
-        assets: Dict[str, Dict[str, Any]] = {}
-        if callable(self.template_assets_provider):
-            try:
-                assets = self.template_assets_provider() or {}
-            except Exception:
-                assets = {}
-        path = str((assets.get(role, {}) or {}).get("template_image", "") or "")
-        if path and Path(path).is_file():
-            return str(Path(path).resolve())
-
-        sku = self._current_sku_name()
-        expected = self.media_path / "template_extractor" / sku / role / f"{sku}_{role}_template.png"
-        return str(expected.resolve()) if expected.is_file() else ""
-
-    def _default_fast_recipe(self, role: str) -> str:
-        if role not in self.SIDEWALL_ROLES:
-            return ""
-        sku = self._current_sku_name()
-        expected = (
-            self.media_path
-            / "R_Recipe"
-            / sku
-            / role
-            / f"{sku}_{role}_fast_recipe.json"
-        ).resolve()
-        return str(expected)
-
-    def _provided_calibration(self, role: str) -> str:
-        if role not in self.MULTIVIEW_ROLES:
-            return ""
-        assets: Dict[str, Dict[str, Any]] = {}
-        if callable(self.offset_assets_provider):
-            try:
-                assets = self.offset_assets_provider() or {}
-            except Exception:
-                assets = {}
-        provided = str(
-            (assets.get(role, {}) or {}).get("calibration_json_path", "") or ""
-        )
-        if provided and Path(provided).is_file():
-            return str(Path(provided).resolve())
-        return ""
-
-    def _default_calibration(self, role: str) -> str:
-        if role not in self.MULTIVIEW_ROLES:
-            return ""
-
-        provided = self._provided_calibration(role)
-        if provided:
-            return provided
-
-        sku = self._current_sku_name()
-        candidates = [
-            self.media_path
-            / "offset_calibration"
-            / sku
-            / role
-            / f"{sku}_{role}_calibration.json",
-            self.media_path / "calibration" / sku / role / "tyre_calibration.json",
-            self.media_path / "calibration" / sku / "tyre_calibration.json",
-            self.project_root / "tyre_calibration.json",
-        ]
-        for path in candidates:
-            if path.is_file():
-                return str(path.resolve())
-        return ""
+    def _v3_patch_folder(self, role: str) -> Path:
+        return (self.media_path / "patch_creation" / self._current_sku_name() / role / "patches_rtor1").resolve()
 
     def _default_patch_folder(self, role: str) -> Path:
         sku = self._current_sku_name()
         root = self.media_path / "augmentation" / sku / role
         candidates = [root / "04_augmented_patches", root / "augmented_patches", root]
         for candidate in candidates:
-            if candidate.is_dir() and any(p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"} for p in candidate.rglob("*")):
+            if candidate.is_dir() and self._has_images(candidate, recursive=True):
                 return candidate.resolve()
         return candidates[0].resolve()
 
-    def _default_output_model(self, role: str) -> Path:
-        """Return the dedicated PatchCore training model path for one SKU role."""
+    @staticmethod
+    def _has_images(folder: Path, recursive: bool) -> bool:
+        if not folder.is_dir():
+            return False
+        iterator = folder.rglob("*") if recursive else folder.glob("*")
+        return any(path.is_file() and path.suffix.lower() in IMAGE_EXTS for path in iterator)
+
+    def _default_output_model(self, role: str, version: str) -> Path:
         sku = self._current_sku_name()
-        return (
-            self.media_path
-            / "training"
-            / sku
-            / role
-            / f"{sku}_{role}_patchcore_model.pth"
-        ).resolve()
+        base = self.media_path / "training" / sku / role
+        if version == "v4":
+            return (base / "version_4" / "model_resnet34_384.pth").resolve()
+        if version == "v3":
+            return (base / "version_3" / "model_finegrained.pth").resolve()
+        if version == "v2":
+            file_role = self._v2_side_name(role)
+            return (
+                base
+                / "version_2"
+                / f"{sku}_{file_role}_dinov2_memory_bank.pt"
+            ).resolve()
+        return (base / f"{sku}_{role}_patchcore_model.pth").resolve()
 
     def _empty_state(self, role: str) -> Dict[str, Any]:
         return {
-            "pipeline": "patch_only",
             "raw_train_folder": "",
             "raw_train_folder_manual": False,
-            "anchor_role": "sidewall1", "sidewall_input": "", "target_input": "",
-            "r_template_path": "", "r_recipe_path": "", "calibration_json_path": "",
-            "out_path": "", "coreset_percentage": 0.10, "batch_size": 32,
-            "num_workers": 0, "keep_generated_patches": True, "result": {},
+            "out_path_v1": "",
+            "out_path_v2": "",
+            "out_path_v3": "",
+            "out_path_v4": "",
+            "coreset_percentage": 0.10,
+            "batch_size": 32,
+            "num_workers": 0,
+            "recursive": True,
+            "tile_size": 672,
+            "result_v1": {},
+            "result_v2": {},
+            "result_v3": {},
+            "result_v4": {},
+            "last_result_version": "",
         }
 
-    def _restore_existing_result(self, role: str, state: Dict[str, Any]) -> None:
-        model_path = Path(str(state.get("out_path") or ""))
+    def _summary_candidates(self, role: str, version: str, model_path: Path) -> list[Path]:
+        sku_root = (self.media_path / "training" / self._current_sku_name()).resolve()
+        if version == "v4":
+            return [model_path.parent / "resnet34_training_summary.json"]
+        if version == "v3":
+            return [model_path.parent / "subpatch_training_summary.json"]
+        if version == "v2":
+            return [
+                model_path.parent / "dinov2_training_summary.json",
+                sku_root / "dinov2_training_summary.json",
+            ]
+        return [
+            model_path.parent / "main_patch_training_summary.json",
+            sku_root / "main_patch_training_summary.json",
+        ]
+
+    def _restore_existing_result(self, role: str, version: str) -> None:
+        state = self.states[role]
+        result_key = self._result_key(version)
+        if state.get(result_key):
+            return
+
+        model_path = Path(str(state.get(self._output_key(version)) or ""))
         if not model_path.is_file():
             return
-        summary_names = {
-            "sidewall1": "raw_to_patchcore_training_summary.json",
-            "sidewall2": "raw_to_patchcore_training_summary.json",
-            "tread": "tread_raw_to_patchcore_training_summary.json",
-            "innerwall": "inner_raw_to_patchcore_training_summary.json",
-            "bead": "bead_raw_to_patchcore_training_summary.json",
-        }
-        preferred_summary = model_path.parent / summary_names[role]
-        legacy_summary = model_path.parent / "tread_raw_to_patchcore_training_summary.json"
-        summary_path = preferred_summary if preferred_summary.is_file() else legacy_summary
-        summary: Dict[str, Any] = {}
-        if summary_path.is_file():
+
+        side_name = self._v2_side_name(role) if version == "v2" else role
+        item: Dict[str, Any] = {}
+        summary_path = Path()
+        for candidate in self._summary_candidates(role, version, model_path):
+            if not candidate.is_file():
+                continue
             try:
-                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+                for row in list(payload.get("results") or []):
+                    if str(row.get("name") or "") == side_name:
+                        item = dict(row)
+                        summary_path = candidate
+                        break
             except Exception:
-                summary = {}
-        training = dict(summary.get("training") or {})
-        preprocessing = dict(summary.get("preprocessing") or {})
-        prepared_root = model_path.parent / "prepared_training"
-        crop_filename = (
-            "01_RAW_R_CROP.png"
-            if role in self.SIDEWALL_ROLES
-            else "01_TREAD_CROP_ORIGINAL.png"
-        )
-        retained_crop_paths = (
-            [
-                str(path.resolve())
-                for path in sorted(prepared_root.rglob(crop_filename))
-                if path.is_file()
-            ]
-            if prepared_root.is_dir()
-            else []
-        )
-        state["result"] = {
+                pass
+            if item:
+                break
+
+        result = {
             "sku_name": self._context_sku,
-            "pipeline": state.get("pipeline"),
             "role": role,
             "display_name": self.ROLE_INFO[role],
+            "training_version": version,
+            "pipeline": "resnet34_v4" if version == "v4" else "subpatch_v3" if version == "v3" else ("dinov2_memory_bank" if version == "v2" else "patchcore_v1"),
             "model_path": str(model_path.resolve()),
             "summary_path": str(summary_path.resolve()) if summary_path.is_file() else "",
-            "timing_csv": str((model_path.parent / "training_timings.csv").resolve()),
-            "preprocess_report_json": str((model_path.parent / "preprocess_report.json").resolve()),
-            "prepared_output_root": str(prepared_root.resolve()),
-            "crop_output_root": str(prepared_root.resolve()),
-            "retained_crop_paths": retained_crop_paths,
-            "retained_crop_count": len(retained_crop_paths),
-            "generated_training_patch_count": int(
-                preprocessing.get("generated_training_patch_count", 0) or 0
-            ),
-            "successful_input_count": int(
-                preprocessing.get("successful_raw_image_count",
-                    preprocessing.get("successful_pair_count", 0)) or 0
-            ),
-            "failed_input_count": int(
-                preprocessing.get("failed_raw_image_count",
-                    preprocessing.get("failed_pair_count", 0)) or 0
-            ),
-            "memory_bank_shape": list(training.get("memory_bank_shape") or []),
-            "total_pipeline_time": float(summary.get("total_pipeline_time", 0.0) or 0.0),
+            "patch_folder": str(item.get("patch_folder") or state.get("raw_train_folder") or ""),
+            "generated_training_patch_count": int(item.get("patch_image_count", 0) or 0),
+            "successful_input_count": int(item.get("successful_patch_image_count", 0) or 0),
+            "failed_input_count": int(item.get("failed_patch_image_count", 0) or 0),
+            "memory_bank_shape": [
+                int(item.get("memory_bank_patch_count", 0) or 0),
+                int(item.get("memory_bank_feature_dimension", 0) or 0),
+            ],
+            "total_pipeline_time": float(item.get("elapsed_seconds", 0.0) or 0.0),
         }
-
-    def _refresh_role_states(self) -> None:
-        for role, row in self.role_rows.items():
-            completed = bool(
-                (self.states[role].get("result") or {}).get("model_path")
+        if version == "v2":
+            result.update(
+                {
+                    "tile_size": int(item.get("tile_size", state.get("tile_size", 672)) or 672),
+                    "dino_patch_size": int(item.get("dino_patch_size", 14) or 14),
+                    "grid_size": int(item.get("grid_size", 0) or 0),
+                    "features_per_image": int(item.get("features_per_image", 0) or 0),
+                    "model_name": str(item.get("model_name", "facebook/dinov2-small")),
+                    "embedding_dim": int(item.get("memory_bank_feature_dimension", 384) or 384),
+                }
             )
-            row.set_state("done", "Completed") if completed else row.set_state(
-                "waiting", "Not trained"
-            )
-            row.set_active(role == self.active_role)
+        self._set_result_for(role, version, result)
 
     def _apply_context_defaults(self, restore_existing: bool = True) -> None:
         for role, state in self.states.items():
-            if not bool(state.get("raw_train_folder_manual")):
+            if self.training_version in ("v3", "v4"):
+                if not str(state.get("raw_train_folder", "")).find("patch_creation") >= 0:
+                    state["pre_v3_patch_folder"] = state.get("raw_train_folder", "")
+                state["raw_train_folder"] = str(state.get("v4_patch_folder" if self.training_version == "v4" else "v3_patch_folder") or self._v3_patch_folder(role))
+            elif ("patch_creation" in str(state.get("raw_train_folder", "")) or bool(state.get("v3_patch_folder") and state.get("raw_train_folder") == state.get("v3_patch_folder"))):
+                state["raw_train_folder"] = str(state.get("pre_v3_patch_folder") or self._default_patch_folder(role))
+            elif not bool(state.get("raw_train_folder_manual")):
                 state["raw_train_folder"] = str(self._default_patch_folder(role))
 
-            expected_model = self._default_output_model(role)
-            current_output = Path(str(state.get("out_path") or ""))
+            if not state.get("out_path_v1"):
+                state["out_path_v1"] = str(self._default_output_model(role, "v1"))
+            if not state.get("out_path_v2"):
+                state["out_path_v2"] = str(self._default_output_model(role, "v2"))
+            if not state.get("out_path_v4"):
+                state["out_path_v4"] = str(self._default_output_model(role, "v4"))
+            if not state.get("out_path_v3"):
+                state["out_path_v3"] = str(self._default_output_model(role, "v3"))
 
-            # Earlier builds accidentally stored PatchCore models below
-            # media/R_Recipe. R_Recipe must contain only R-recipe artifacts.
-            # Automatically redirect that stale default to media/training.
-            stale_r_recipe_output = (
-                bool(str(current_output))
-                and "r_recipe" in {part.lower() for part in current_output.parts}
-                and current_output.name.endswith("_patchcore_model.pth")
-            )
-            if not state.get("out_path") or stale_r_recipe_output:
-                state["out_path"] = str(expected_model)
-                if stale_r_recipe_output:
-                    state["result"] = {}
-
-            if restore_existing and not state.get("result"):
-                self._restore_existing_result(role, state)
+            if restore_existing:
+                self._restore_existing_result(role, "v1")
+                self._restore_existing_result(role, "v2")
+                self._restore_existing_result(role, "v3")
+                self._restore_existing_result(role, "v4")
+                if not state.get("last_result_version"):
+                    existing = []
+                    for version in ("v1", "v2", "v3", "v4"):
+                        result = self._result_for(role, version)
+                        path = Path(str(result.get("model_path") or ""))
+                        if path.is_file():
+                            try:
+                                existing.append((path.stat().st_mtime, version))
+                            except OSError:
+                                pass
+                    if existing:
+                        state["last_result_version"] = max(existing)[1]
 
     def reset_for_sku(self, sku_name: Optional[str] = None) -> None:
         if self.is_running:
             return
         sku = _safe_name(sku_name or self._current_sku_name())
         self._context_sku = sku
-        self.states = {
-            role: self._empty_state(role) for role in self.ROLE_INFO
-        }
+        self.states = {role: self._empty_state(role) for role in self.ROLE_INFO}
         self.active_role = "sidewall1"
         self._apply_context_defaults(restore_existing=True)
         self._refresh_role_states()
@@ -757,207 +819,314 @@ class NewSKUTrainingPage(QWidget):
             return
         self._apply_context_defaults(restore_existing=True)
         self._refresh_role_states()
-        if sku != "unknown_sku":
-            self._load_active_state()
+        self._load_active_state()
 
     def set_active_role(self, role: str) -> None:
         if self.is_running or role not in self.ROLE_INFO:
             return
         self._store_widget_values()
         self.active_role = role
-        for item_role, row in self.role_rows.items():
-            row.set_active(item_role == role)
+        self._refresh_role_states()
         self._load_active_state()
 
+    def _on_version_changed(self) -> None:
+        if self._loading_widgets or self.is_running:
+            return
+        self._store_widget_values()
+        version = str(self.version_combo.currentData() or "v1")
+        if version not in self.VERSION_INFO:
+            version = "v1"
+        self.training_version = version
+        self._apply_context_defaults(restore_existing=True)
+        self._refresh_role_states()
+        self._load_active_state()
+        self.log_box.clear()
+        self.status_title.setText("Ready")
+
     def _load_active_state(self) -> None:
+        if self.active_role not in self.states:
+            return
         state = self.states[self.active_role]
         self._loading_widgets = True
         try:
-            display = self.ROLE_INFO[self.active_role]
-            self.active_title.setText(f"{display} Training")
-            self.pipeline_badge.setText("PATCH-ONLY TRAINING")
-            self.local_train_button.setText(f"Start {display} Training")
-            for key in self.path_rows:
-                self._set_path_row_visible(key, key in {"raw_train_folder", "out_path"})
-            for widget in self.anchor_widgets: widget.setVisible(False)
-            for key, edit in self.path_edits.items(): edit.setText(str(state.get(key) or ""))
-            self.coreset_spin.setValue(float(state.get("coreset_percentage",0.10))*100.0)
-            self.batch_spin.setValue(int(state.get("batch_size",32)))
-            self.worker_spin.setValue(int(state.get("num_workers",0)))
-            self.keep_patches_check.setChecked(bool(state.get("keep_generated_patches",True)))
-            self._show_result(dict(state.get("result") or {}))
-        finally: self._loading_widgets=False
+            self.active_title.setText(f"{self.ROLE_INFO[self.active_role]} Training")
+            self.pipeline_badge.setText(self.VERSION_INFO[self.training_version]["badge"])
+            self.local_train_button.setText(
+                f"Start {self.ROLE_INFO[self.active_role]} Training"
+            )
+            self.patch_folder_edit.setText(str(state.get("raw_train_folder") or ""))
+            self.output_edit.setText(str(state.get(self._output_key()) or ""))
+
+            self.coreset_spin.setValue(float(state.get("coreset_percentage", 0.10)) * 100.0)
+            self.batch_spin.setValue(int(state.get("batch_size", 32)))
+            self.worker_spin.setValue(int(state.get("num_workers", 0)))
+            self.recursive_check.setChecked(bool(state.get("recursive", True)))
+            self.tile_size_spin.setValue(int(state.get("tile_size", 672)))
+
+            is_v1 = self.training_version == "v1"
+            self.v1_settings_widget.setVisible(is_v1)
+            self.v2_settings_widget.setVisible(self.training_version == "v2")
+            self.v1_settings_widget.setVisible(is_v1)
+            self.patch_browse_button.setVisible(True)
+            self.output_browse_button.setVisible(True)
+            self.patch_folder_edit.setReadOnly(True)
+            self.output_edit.setReadOnly(True)
+            self.config_grid.itemAtPosition(0, 0).widget().setText("Patch Creation Folder" if self.training_version in ("v3", "v4") else "Augmented Patch Folder")
+
+            # The button opens the existing false-detection retraining workspace
+            # for every version. It must never launch ordinary model training.
+            self.retrain_button.setEnabled(not self.is_running)
+            self.retrain_button.setToolTip(
+                "Open the false-detection retraining workspace for the selected version and view."
+            )
+
+            self.train_all_button.setToolTip(
+                "Train all five PatchCore Version-1 models."
+                if is_v1
+                else (("Build all five ResNet34 Version-4 memory banks from Patch Creation." if self.training_version == "v4" else "Build all five SubPatch Version-3 memory banks from Patch Creation.") if self.training_version in ("v3", "v4") else "Build all five DINOv2 Version-2 full memory banks.")
+            )
+            self._show_result(self._result_for(self.active_role, self.training_version))
+        finally:
+            self._loading_widgets = False
 
     def _store_widget_values(self, *_args) -> None:
         if self._loading_widgets or self.active_role not in self.states:
             return
         state = self.states[self.active_role]
-        for key, edit in self.path_edits.items():
-            state[key] = edit.text().strip()
-        state["anchor_role"] = str(self.anchor_combo.currentData() or "sidewall1")
+        if self.training_version not in ("v3", "v4"):
+            state["raw_train_folder"] = self.patch_folder_edit.text().strip()
+        state[self._output_key()] = self.output_edit.text().strip()
         state["coreset_percentage"] = float(self.coreset_spin.value()) / 100.0
         state["batch_size"] = int(self.batch_spin.value())
         state["num_workers"] = int(self.worker_spin.value())
-        state["keep_generated_patches"] = bool(self.keep_patches_check.isChecked())
+        state["recursive"] = bool(self.recursive_check.isChecked())
+        state["tile_size"] = int(self.tile_size_spin.value())
 
-    def _on_anchor_changed(self) -> None:
-        if self._loading_widgets or self.active_role not in self.MULTIVIEW_ROLES:
-            return
-        anchor_role = str(self.anchor_combo.currentData() or "sidewall1")
-        state = self.states[self.active_role]
-        state["anchor_role"] = anchor_role
-        sidewall_folder, target_folder = self._paired_capture_folders(
-            anchor_role, self.active_role
-        )
-        state["sidewall_input"] = str(sidewall_folder)
-        state["target_input"] = str(target_folder)
-        state["sidewall_input_manual"] = False
-        state["target_input_manual"] = False
-        state["r_template_path"] = self._default_template(anchor_role)
-        self._load_active_state()
+    def _refresh_role_states(self) -> None:
+        pipeline_text = self.VERSION_INFO[self.training_version]["sidebar"]
+        for role, row in self.role_rows.items():
+            row.set_pipeline_text(pipeline_text)
+            completed = bool(self._result_for(role, self.training_version).get("model_path"))
+            row.set_state("done", "Completed") if completed else row.set_state(
+                "waiting", "Not trained"
+            )
+            row.set_active(role == self.active_role)
 
-    def _browse_path(self, key: str, chooser_type: str) -> None:
+    def _browse_patch_folder(self) -> None:
         if self.is_running:
             return
-        current = str(self.states[self.active_role].get(key) or self.project_root)
-        selected = ""
-        if chooser_type == "folder":
-            selected = QFileDialog.getExistingDirectory(self, "Choose Folder", current)
-        elif chooser_type == "image":
-            selected, _ = QFileDialog.getOpenFileName(
-                self,
-                "Choose R Template",
-                current,
-                "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff);;All Files (*)",
-            )
-        elif chooser_type == "json":
-            selected, _ = QFileDialog.getOpenFileName(
-                self, "Choose Calibration JSON", current, "JSON Files (*.json);;All Files (*)"
-            )
-        elif chooser_type == "save_model":
-            selected, _ = QFileDialog.getSaveFileName(
-                self,
-                "Choose Output PatchCore Model",
-                current,
-                "PyTorch Model (*.pth);;All Files (*)",
-            )
-            if selected and not Path(selected).suffix:
-                selected += ".pth"
-        if selected:
-            self.states[self.active_role][key] = str(Path(selected).expanduser().resolve())
-            if key in ("raw_train_folder", "sidewall_input", "target_input"):
-                self.states[self.active_role][f"{key}_manual"] = True
-            self.states[self.active_role]["result"] = {}
-            self._load_active_state()
-            self.role_rows[self.active_role].set_state("waiting", "Not trained")
+        start = self.patch_folder_edit.text().strip() or str(self.media_path)
+        selected = QFileDialog.getExistingDirectory(
+            self, "Select Patch Creation Folder" if self.training_version in ("v3", "v4") else "Select Augmented Patch Folder", start
+        )
+        if not selected:
+            return
+        state = self.states[self.active_role]
+        state["raw_train_folder"] = str(Path(selected).expanduser().resolve())
+        if self.training_version in ("v3", "v4"):
+            state["v4_patch_folder" if self.training_version == "v4" else "v3_patch_folder"] = state["raw_train_folder"]
+        else:
+            state["raw_train_folder_manual"] = True
+        state[self._result_key()] = {}
+        self._load_active_state()
+        self._refresh_role_states()
+
+    def _browse_output_model(self) -> None:
+        if self.is_running:
+            return
+        state = self.states[self.active_role]
+        current = str(state.get(self._output_key()) or self._default_output_model(
+            self.active_role, self.training_version
+        ))
+        if self.training_version in ("v3", "v4"):
+            title = "Save Version-4 ResNet34 Model" if self.training_version == "v4" else "Save Version-3 SubPatch Model"
+            file_filter = "PyTorch Model (*.pth);;All Files (*)"
+            default_suffix = ".pth"
+        elif self.training_version == "v2":
+            title = "Save Version-2 DINOv2 Memory Bank"
+            file_filter = "PyTorch Memory Bank (*.pt);;All Files (*)"
+            default_suffix = ".pt"
+        else:
+            title = "Save Version-1 PatchCore Model"
+            file_filter = "PyTorch Model (*.pth);;All Files (*)"
+            default_suffix = ".pth"
+
+        selected, _ = QFileDialog.getSaveFileName(self, title, current, file_filter)
+        if not selected:
+            return
+        path = Path(selected).expanduser()
+        if not path.suffix:
+            path = path.with_suffix(default_suffix)
+        state[self._output_key()] = str(path.resolve())
+        state[self._result_key()] = {}
+        self._load_active_state()
+        self._refresh_role_states()
 
     def _validate_active_config(self) -> Optional[Dict[str, Any]]:
-        self._store_widget_values(); role=self.active_role; state=self.states[role]; sku=self._current_sku_name()
-        if sku=="unknown_sku": QMessageBox.warning(self,"Training","Complete and save SKU Setup first."); return None
-        patch_folder=Path(str(state.get("raw_train_folder") or "")); output_model=Path(str(state.get("out_path") or ""))
-        if not patch_folder.is_dir(): QMessageBox.warning(self,"Training",f"Choose a valid augmented patch folder for {self.ROLE_INFO[role]}.\n\n{patch_folder}"); return None
-        if not any(p.is_file() and p.suffix.lower() in {".png",".jpg",".jpeg",".bmp",".tif",".tiff"} for p in patch_folder.rglob("*")):
-            QMessageBox.warning(self,"Training",f"No patch images found in:\n{patch_folder}"); return None
-        if not str(output_model): QMessageBox.warning(self,"Training","Choose the output model path."); return None
-        return {"pipeline":"patch_only","role":role,"display_name":self.ROLE_INFO[role],"sku_name":sku,"patch_folder":str(patch_folder.resolve()),"out_path":str(output_model.resolve()),"coreset_percentage":float(state.get("coreset_percentage",0.10)),"batch_size":int(state.get("batch_size",32)),"num_workers":int(state.get("num_workers",0)),"recursive":bool(state.get("keep_generated_patches",True))}
+        self._store_widget_values()
+        role = self.active_role
+        state = self.states[role]
+        sku = self._current_sku_name()
+
+        if sku == "unknown_sku":
+            QMessageBox.warning(self, "Training", "Complete and save SKU Setup first.")
+            return None
+
+        patch_folder = Path(str(state.get("raw_train_folder") or ""))
+        output_model = Path(str(state.get(self._output_key()) or ""))
+        recursive = True if self.training_version in ("v2", "v3", "v4") else bool(state.get("recursive", True))
+
+        if not patch_folder.is_dir():
+            QMessageBox.warning(
+                self,
+                "Training",
+                f"Choose a valid {'Patch Creation' if self.training_version in ('v3', 'v4') else 'augmented'} patch folder for {self.ROLE_INFO[role]}.\n\n"
+                f"{patch_folder}",
+            )
+            return None
+        if not self._has_images(patch_folder, recursive=recursive):
+            QMessageBox.warning(self, "Training", f"No patch images found in:\n{patch_folder}")
+            return None
+        if not str(output_model):
+            QMessageBox.warning(self, "Training", "Choose the output model path.")
+            return None
+
+        config: Dict[str, Any] = {
+            "training_version": self.training_version,
+            "role": role,
+            "display_name": self.ROLE_INFO[role],
+            "sku_name": sku,
+            "patch_folder": str(patch_folder.resolve()),
+            "out_path": str(output_model.resolve()),
+        }
+
+        if self.training_version in ("v3", "v4"):
+            return config
+        if self.training_version == "v2":
+            tile_size = int(state.get("tile_size", 672))
+            if tile_size <= 0 or tile_size % 14 != 0:
+                QMessageBox.warning(
+                    self,
+                    "Version 2 Training",
+                    f"Tile Size must be a positive multiple of 14.\n\nCurrent value: {tile_size}",
+                )
+                return None
+            config["tile_size"] = tile_size
+        else:
+            config.update(
+                {
+                    "coreset_percentage": float(state.get("coreset_percentage", 0.10)),
+                    "batch_size": int(state.get("batch_size", 32)),
+                    "num_workers": int(state.get("num_workers", 0)),
+                    "recursive": bool(state.get("recursive", True)),
+                }
+            )
+        return config
 
     def _build_all_training_config(self) -> Optional[Dict[str, Any]]:
-        self._store_widget_values(); sku=self._current_sku_name(); jobs=[]; errors=[]
-        role_names={"sidewall1":"sidewall1","sidewall2":"sidewall2","tread":"tread","innerwall":"inner","bead":"bead"}
-        for role in ("sidewall1","sidewall2","tread","innerwall","bead"):
-            state=self.states[role]; folder=Path(str(state.get("raw_train_folder") or self._default_patch_folder(role))); model=Path(str(state.get("out_path") or self._default_output_model(role)))
-            if not folder.is_dir(): errors.append(f"{self.ROLE_INFO[role]}: augmented patch folder is invalid: {folder}")
-            elif not any(p.is_file() and p.suffix.lower() in {".png",".jpg",".jpeg",".bmp",".tif",".tiff"} for p in folder.rglob("*")): errors.append(f"{self.ROLE_INFO[role]}: no patch images found in {folder}")
-            jobs.append({"name":role_names[role],"enabled":True,"patch_folder":str(folder.resolve()),"out_model":str(model.resolve()),"image_batch_size":int(state.get("batch_size",32)),"num_workers":int(state.get("num_workers",0)),"coreset_percentage":float(state.get("coreset_percentage",0.10)),"recursive":bool(state.get("keep_generated_patches",True))})
-        if errors: QMessageBox.warning(self,"Train All 5 Sides","Please correct these inputs:\n\n"+"\n".join(errors)); return None
-        root=(self.media_path/"training"/sku).resolve()
-        return {"cycle_name":f"{sku}_patch_only_training_cycle","cycle_config_root":str(root),"output_root":str(root),"max_parallel_workers":min(2,max(1,os.cpu_count() or 1)),"cuda_visible_devices":"0","cpu_threads_per_worker":1,"device":"auto","image_batch_size":32,"num_workers":0,"input_size":224,"feature_patch_size":3,"coreset_percentage":0.1,"seed":0,"recursive":True,"jobs":jobs}
+        self._store_widget_values()
+        sku = self._current_sku_name()
+        if sku == "unknown_sku":
+            QMessageBox.warning(self, "Train All 5 Sides", "Complete and save SKU Setup first.")
+            return None
 
-    def start_all_training(self) -> None:
-        if self.is_running:
-            return
-        config = self._build_all_training_config()
-        if config is None:
-            return
-        reply = QMessageBox.question(
-            self, "Train All 5 Sides",
-            "Start patch-only PatchCore training for all five inspection views?\n\nEach model will use its augmented patch folder directly.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
-        self.running_role = "all"
-        self.log_box.clear()
-        self.log_box.appendPlainText("Starting AI-team patch-only five-side training cycle...")
-        self.status_title.setText("Training all five sides")
-        self.result_pill.setText("RUNNING ALL")
-        self.progress.setRange(0, 0)
-        for row in self.role_rows.values():
-            row.set_state("running", "Running")
-        self._set_controls_enabled(False)
-        self.worker = FiveSideTrainingWorker(config, str(self.project_root), self)
-        self.worker.statusSignal.connect(self._on_training_status)
-        self.worker.finishedSignal.connect(self._on_all_training_finished)
-        self.worker.errorSignal.connect(self._on_all_training_error)
-        self.worker.start()
+        errors: list[str] = []
+        jobs: list[Dict[str, Any]] = []
+        for role in self.ROLE_ORDER:
+            state = self.states[role]
+            folder = Path(str(state.get("v4_patch_folder" if self.training_version == "v4" else "v3_patch_folder") or self._v3_patch_folder(role))) if self.training_version in ("v3", "v4") else Path(str(state.get("raw_train_folder") or self._default_patch_folder(role)))
+            model = Path(
+                str(
+                    state.get(self._output_key())
+                    or self._default_output_model(role, self.training_version)
+                )
+            )
+            recursive = True if self.training_version in ("v2", "v3", "v4") else bool(state.get("recursive", True))
+            if not folder.is_dir():
+                errors.append(f"{self.ROLE_INFO[role]}: invalid patch folder: {folder}")
+            elif not self._has_images(folder, recursive=recursive):
+                errors.append(f"{self.ROLE_INFO[role]}: no patch images found in {folder}")
 
-    def _on_all_training_finished(self, summary: Dict[str, Any]) -> None:
-        role_map = {"sidewall1": "sidewall1", "sidewall2": "sidewall2", "tread": "tread", "inner": "innerwall", "bead": "bead"}
-        failed = []
-        for item in list(summary.get("results") or []):
-            role = role_map.get(str(item.get("name", "")))
-            if not role:
-                continue
-            status = str(item.get("status", ""))
-            if status == "success" and item.get("out_model_path"):
-                result = {
-                    "sku_name": self._current_sku_name(), "role": role,
-                    "display_name": self.ROLE_INFO[role], "pipeline": "patch_only",
-                    "model_path": str(item.get("out_model_path", "")),
-                    "summary_path": str(Path(str(item.get("out_model_path", ""))).resolve().parent / "main_patch_training_summary.json"),
-                    "patch_folder": str(item.get("patch_folder", "")),
-                    "timing_csv": str(Path(str(item.get("out_model_path", ""))).resolve().parent / "main_patch_training_summary.csv"),
-                    "worker_log": str(item.get("worker_log", "")),
-                    "total_pipeline_time": float(item.get("elapsed_seconds", 0.0) or 0.0),
-                    "generated_training_patch_count": int(item.get("patch_image_count", 0) or 0),
-                    "successful_input_count": int(item.get("successful_patch_image_count", 0) or 0),
-                    "failed_input_count": int(item.get("failed_patch_image_count", 0) or 0),
-                    "cycle_output_root": str(summary.get("cycle_output_root", "")),
-                }
-                self.states[role]["result"] = result
-                self.role_rows[role].set_state("done", "Completed")
-                self.trainingSaved.emit(role, dict(result))
+            if self.training_version in ("v3", "v4"):
+                jobs.append({"name": role, "enabled": True, "patch_folder": str(folder.resolve()), "out_model": str(model.resolve())})
+            elif self.training_version == "v2":
+                tile_size = int(state.get("tile_size", 672))
+                if tile_size <= 0 or tile_size % 14 != 0:
+                    errors.append(
+                        f"{self.ROLE_INFO[role]}: Tile Size {tile_size} must be divisible by 14"
+                    )
+                jobs.append(
+                    {
+                        "name": self._v2_side_name(role),
+                        "enabled": True,
+                        "patch_folder": str(folder.resolve()),
+                        "out_model": str(model.resolve()),
+                        "tile_size": tile_size,
+                    }
+                )
             else:
-                self.role_rows[role].set_state("failed", "Failed")
-                failed.append(self.ROLE_INFO[role])
-        self.progress.setRange(0, 100); self.progress.setValue(100)
-        self.result_pill.setText("COMPLETED" if not failed else "PARTIAL")
-        self.status_title.setText("Five-side training completed" if not failed else "Five-side training completed with failures")
-        self._set_controls_enabled(True)
-        if self.worker is not None:
-            self.worker.deleteLater(); self.worker = None
-        self.running_role = None
-        self._show_result(dict(self.states[self.active_role].get("result") or {}))
-        message = (
-            "All models and related files were saved in their respective side folders.\n\n"
-            f"SKU training root:\n{summary.get('cycle_output_root', '')}"
-        )
-        if failed: message += "\n\nFailed or skipped: " + ", ".join(failed)
-        QMessageBox.information(self, "Five-Side Training", message)
+                jobs.append(
+                    {
+                        "name": role,
+                        "enabled": True,
+                        "patch_folder": str(folder.resolve()),
+                        "out_model": str(model.resolve()),
+                        "image_batch_size": int(state.get("batch_size", 32)),
+                        "num_workers": int(state.get("num_workers", 0)),
+                        "coreset_percentage": float(state.get("coreset_percentage", 0.10)),
+                        "recursive": bool(state.get("recursive", True)),
+                    }
+                )
 
-    def _on_all_training_error(self, message: str) -> None:
-        for role, row in self.role_rows.items():
-            if not (self.states[role].get("result") or {}).get("model_path"):
-                row.set_state("failed", "Failed")
-        self.progress.setRange(0, 100); self.progress.setValue(0)
-        self.result_pill.setText("FAILED")
-        self.status_title.setText("Five-side training failed")
-        self.log_box.appendPlainText(str(message))
-        self._set_controls_enabled(True)
-        if self.worker is not None:
-            self.worker.deleteLater(); self.worker = None
-        self.running_role = None
-        QMessageBox.critical(self, "Five-Side Training Error", str(message))
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Train All 5 Sides",
+                "Please correct these inputs:\n\n" + "\n".join(errors),
+            )
+            return None
+
+        root = (self.media_path / "training" / sku).resolve()
+        if self.training_version in ("v3", "v4"):
+            return {"training_version": self.training_version, "pipeline": "resnet34_v4" if self.training_version == "v4" else "subpatch_v3", "sku_name": sku,
+                    "cycle_config_root": str(root), "output_root": str(root), "jobs": jobs}
+        if self.training_version == "v2":
+            return {
+                "training_version": "v2",
+                "pipeline": "dinov2_memory_bank",
+                "cycle_config_root": str(root),
+                "output_root": str(root),
+                "model_name": "facebook/dinov2-small",
+                "tile_size": 672,
+                "dino_patch_size": 14,
+                "embedding_dim": 384,
+                "device": "auto",
+                "save_as_fp16": False,
+                "recursive": True,
+                "progress_every": 20,
+                "overwrite": True,
+                "jobs": jobs,
+            }
+
+        return {
+            "training_version": "v1",
+            "pipeline": "patchcore_v1",
+            "cycle_name": f"{sku}_patch_only_training_cycle",
+            "cycle_config_root": str(root),
+            "output_root": str(root),
+            "max_parallel_workers": min(2, max(1, os.cpu_count() or 1)),
+            "cuda_visible_devices": "0",
+            "cpu_threads_per_worker": 1,
+            "device": "auto",
+            "image_batch_size": 32,
+            "num_workers": 0,
+            "input_size": 224,
+            "feature_patch_size": 3,
+            "coreset_percentage": 0.1,
+            "seed": 0,
+            "recursive": True,
+            "jobs": jobs,
+        }
 
     def start_active_training(self) -> None:
         if self.is_running:
@@ -968,11 +1137,17 @@ class NewSKUTrainingPage(QWidget):
 
         role = self.active_role
         display = self.ROLE_INFO[role]
+        version_name = self.VERSION_INFO[self.training_version]["display"]
+        setting_line = (
+            f"Tile Size: {config['tile_size']}\n\n"
+            if self.training_version == "v2"
+            else ""
+        )
         reply = QMessageBox.question(
             self,
             f"Train {display}",
-            f"Start local PatchCore training for {display}?\n\n"
-            f"Output model:\n{config['out_path']}",
+            f"Start {version_name} training for {display}?\n\n"
+            f"{setting_line}Output model:\n{config['out_path']}",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -981,38 +1156,179 @@ class NewSKUTrainingPage(QWidget):
 
         self.running_role = role
         self.log_box.clear()
-        self.log_box.appendPlainText(f"Starting {display} local training...")
+        self.log_box.appendPlainText(f"Starting {display} - {version_name}...")
         self.status_title.setText(f"Training {display}")
-        self.result_pill.setText("RUNNING")
-        self.result_pill.setStyleSheet(
-            "background:#eaf3ff; color:#246a9a; border-radius:12px; "
-            "padding:0 10px; font:700 8pt 'Segoe UI';"
-        )
+        self._set_result_pill("running", "RUNNING")
         self.progress.setRange(0, 0)
         self.role_rows[role].set_state("running", "Running")
         self._set_controls_enabled(False)
 
         self.worker = LocalTrainingWorker(config, str(self.project_root), self)
         self.worker.statusSignal.connect(self._on_training_status)
-        self.worker.finishedSignal.connect(lambda result, r=role: self._on_training_finished(r, result))
-        self.worker.errorSignal.connect(lambda message, r=role: self._on_training_error(r, message))
+        self.worker.finishedSignal.connect(
+            lambda result, r=role: self._on_training_finished(r, result)
+        )
+        self.worker.errorSignal.connect(
+            lambda message, r=role: self._on_training_error(r, message)
+        )
         self.worker.start()
+
+    def start_all_training(self) -> None:
+        if self.is_running:
+            return
+        config = self._build_all_training_config()
+        if config is None:
+            return
+
+        version_name = self.VERSION_INFO[self.training_version]["display"]
+        extra = (
+            "Each side uses its own Tile Size value and the DINOv2 full-memory-bank builder."
+            if self.training_version == "v2"
+            else ("Each side uses Patch Creation patches with the AI team's fixed SubPatch settings." if self.training_version in ("v3", "v4") else "Each model uses its augmented patch folder directly.")
+        )
+        reply = QMessageBox.question(
+            self,
+            "Train All 5 Sides",
+            f"Start {version_name} training for all five inspection views?\n\n{extra}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self.running_role = "all"
+        self.log_box.clear()
+        self.log_box.appendPlainText(f"Starting all five sides - {version_name}...")
+        self.status_title.setText("Training all five sides")
+        self._set_result_pill("running", "RUNNING ALL")
+        self.progress.setRange(0, 0)
+        for row in self.role_rows.values():
+            row.set_state("running", "Running")
+        self._set_controls_enabled(False)
+
+        self.worker = FiveSideTrainingWorker(config, str(self.project_root), self)
+        self.worker.statusSignal.connect(self._on_training_status)
+        self.worker.finishedSignal.connect(self._on_all_training_finished)
+        self.worker.errorSignal.connect(self._on_all_training_error)
+        self.worker.start()
+
+    def _on_all_training_finished(self, summary: Dict[str, Any]) -> None:
+        version = str(summary.get("training_version") or self.training_version)
+        role_map = {
+            "sidewall1": "sidewall1",
+            "sidewall2": "sidewall2",
+            "tread": "tread",
+            "inner": "innerwall",
+            "innerwall": "innerwall",
+            "bead": "bead",
+        }
+        failed: list[str] = []
+
+        for item in list(summary.get("results") or []):
+            role = role_map.get(str(item.get("name", "")))
+            if not role:
+                continue
+            if str(item.get("status", "")) == "success" and item.get("out_model_path"):
+                result = {
+                    "sku_name": self._current_sku_name(),
+                    "role": role,
+                    "display_name": self.ROLE_INFO[role],
+                    "training_version": version,
+                    "pipeline": "resnet34_v4" if version == "v4" else "subpatch_v3" if version == "v3" else ("dinov2_memory_bank" if version == "v2" else "patchcore_v1"),
+                    "model_path": str(item.get("out_model_path", "")),
+                    "summary_path": str(summary.get("summary_path", "")),
+                    "patch_folder": str(item.get("patch_folder", "")),
+                    "worker_log": str(item.get("worker_log", "")),
+                    "total_pipeline_time": float(item.get("elapsed_seconds", 0.0) or 0.0),
+                    "generated_training_patch_count": int(item.get("patch_image_count", 0) or 0),
+                    "successful_input_count": int(
+                        item.get("successful_patch_image_count", 0) or 0
+                    ),
+                    "failed_input_count": int(item.get("failed_patch_image_count", 0) or 0),
+                    "memory_bank_shape": [
+                        int(item.get("memory_bank_patch_count", 0) or 0),
+                        int(item.get("memory_bank_feature_dimension", 0) or 0),
+                    ],
+                    "cycle_output_root": str(summary.get("cycle_output_root", "")),
+                }
+                if version == "v2":
+                    result.update(
+                        {
+                            "tile_size": int(item.get("tile_size", 672) or 672),
+                            "dino_patch_size": int(item.get("dino_patch_size", 14) or 14),
+                            "grid_size": int(item.get("grid_size", 0) or 0),
+                            "features_per_image": int(item.get("features_per_image", 0) or 0),
+                            "model_name": str(
+                                item.get("model_name", "facebook/dinov2-small")
+                            ),
+                            "embedding_dim": int(
+                                item.get("memory_bank_feature_dimension", 384) or 384
+                            ),
+                        }
+                    )
+                self._set_result_for(role, version, result)
+                self.role_rows[role].set_state("done", "Completed")
+                self.trainingSaved.emit(role, dict(result))
+            else:
+                self.role_rows[role].set_state("failed", "Failed")
+                failed.append(self.ROLE_INFO[role])
+
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100 if not failed else 0)
+        self._set_result_pill("done" if not failed else "partial", "COMPLETED" if not failed else "PARTIAL")
+        self.status_title.setText(
+            "Five-side training completed"
+            if not failed
+            else "Five-side training completed with failures"
+        )
+        self._set_controls_enabled(True)
+        if self.worker is not None:
+            self.worker.deleteLater()
+            self.worker = None
+        self.running_role = None
+        self._show_result(self._result_for(self.active_role, self.training_version))
+
+        message = (
+            "All completed artifacts were saved in their version-specific training folders.\n\n"
+            f"SKU training root:\n{summary.get('cycle_output_root', '')}"
+        )
+        if failed:
+            message += "\n\nFailed or skipped: " + ", ".join(failed)
+        QMessageBox.information(self, "Five-Side Training", message)
+
+    def _on_all_training_error(self, message: str) -> None:
+        for role, row in self.role_rows.items():
+            if not self._result_for(role, self.training_version).get("model_path"):
+                row.set_state("failed", "Failed")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self._set_result_pill("failed", "FAILED")
+        self.status_title.setText("Five-side training failed")
+        self.log_box.appendPlainText(str(message))
+        self._set_controls_enabled(True)
+        if self.worker is not None:
+            self.worker.deleteLater()
+            self.worker = None
+        self.running_role = None
+        QMessageBox.critical(self, "Five-Side Training Error", str(message))
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         for row in self.role_rows.values():
             row.set_training_enabled(enabled)
-        for _key, (_label, _edit, button) in self.path_rows.items():
-            button.setEnabled(enabled)
-        self.anchor_combo.setEnabled(enabled)
+        self.version_combo.setEnabled(enabled)
+        self.patch_browse_button.setEnabled(enabled)
+        self.output_browse_button.setEnabled(enabled)
         self.coreset_spin.setEnabled(enabled)
         self.batch_spin.setEnabled(enabled)
         self.worker_spin.setEnabled(enabled)
-        self.keep_patches_check.setEnabled(enabled)
+        self.recursive_check.setEnabled(enabled)
+        self.tile_size_spin.setEnabled(enabled)
         self.train_all_button.setEnabled(enabled)
         self.local_train_button.setEnabled(enabled)
         self.next_button.setEnabled(enabled)
         self.cloud_button.setEnabled(enabled)
         self.open_output_button.setEnabled(enabled)
+        self.retrain_button.setEnabled(enabled)
 
     def _on_training_status(self, message: str) -> None:
         text = str(message).strip()
@@ -1025,18 +1341,16 @@ class NewSKUTrainingPage(QWidget):
 
     def _on_training_finished(self, role: str, result: Dict[str, Any]) -> None:
         result = dict(result or {})
+        version = str(result.get("training_version") or self.training_version)
         result.setdefault("sku_name", self._current_sku_name())
         result.setdefault("role", role)
         result.setdefault("display_name", self.ROLE_INFO[role])
-        self.states[role]["result"] = result
+        self._set_result_for(role, version, result)
+
         self.role_rows[role].set_state("done", "Completed")
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        self.result_pill.setText("COMPLETED")
-        self.result_pill.setStyleSheet(
-            "background:#e8f6ed; color:#26733a; border-radius:12px; "
-            "padding:0 10px; font:700 8pt 'Segoe UI';"
-        )
+        self._set_result_pill("done", "COMPLETED")
         self.status_title.setText(f"{self.ROLE_INFO[role]} training completed")
         self._show_result(result)
         self._set_controls_enabled(True)
@@ -1047,23 +1361,19 @@ class NewSKUTrainingPage(QWidget):
             self.worker = None
         self.running_role = None
 
+        version_name = self.VERSION_INFO.get(version, {}).get("display", version)
         QMessageBox.information(
             self,
             "Training Completed",
-            f"{self.ROLE_INFO[role]} PatchCore model trained successfully.\n\n"
-            f"Model:\n{result.get('model_path', '')}\n\n"
-            f"Saved cropped images:\n{result.get('crop_output_root', '')}",
+            f"{self.ROLE_INFO[role]} {version_name} completed successfully.\n\n"
+            f"Model / memory bank:\n{result.get('model_path', '')}",
         )
 
     def _on_training_error(self, role: str, message: str) -> None:
         self.role_rows[role].set_state("failed", "Failed")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.result_pill.setText("FAILED")
-        self.result_pill.setStyleSheet(
-            "background:#fff0ed; color:#b43b2f; border-radius:12px; "
-            "padding:0 10px; font:700 8pt 'Segoe UI';"
-        )
+        self._set_result_pill("failed", "FAILED")
         self.status_title.setText("Training failed")
         self.log_box.appendPlainText(str(message))
         self._set_controls_enabled(True)
@@ -1075,35 +1385,33 @@ class NewSKUTrainingPage(QWidget):
 
     def _show_result(self, result: Dict[str, Any]) -> None:
         if not result:
-            self.result_summary.setText("No local model has been trained for this view.")
-            self.result_pill.setText("NOT TRAINED")
-            self.result_pill.setStyleSheet(
-                "background:#f4eff8; color:#7a6e86; border-radius:12px; "
-                "padding:0 10px; font:700 8pt 'Segoe UI';"
-            )
+            self.result_summary.setText("No local model has been trained for this view and version.")
+            self._set_result_pill("waiting", "NOT TRAINED")
             return
 
+        version = str(result.get("training_version") or "v1")
+        version_name = self.VERSION_INFO.get(version, {}).get("display", version)
         memory_shape = result.get("memory_bank_shape") or []
-        crop_count = int(result.get("retained_crop_count", 0) or 0)
-        crop_root = str(
-            result.get("crop_output_root")
-            or result.get("prepared_output_root")
-            or ""
-        )
+        extra = ""
+        if version == "v2":
+            extra = (
+                f"\nTile Size: {result.get('tile_size', 672)}    |    "
+                f"DINO Grid: {result.get('grid_size', '')} × {result.get('grid_size', '')}    |    "
+                f"Model: {result.get('model_name', 'facebook/dinov2-small')}"
+            )
+
         self.result_summary.setText(
-            f"Model: {result.get('model_path', '')}\n"
-            f"Patch folder: {result.get('patch_folder', crop_root)}\n"
-            f"Generated patches: {result.get('generated_training_patch_count', 0)}    |    "
-            f"Successful inputs: {result.get('successful_input_count', 0)}    |    "
-            f"Failed inputs: {result.get('failed_input_count', 0)}    |    "
+            f"Version: {version_name}\n"
+            f"Artifact: {result.get('model_path', '')}\n"
+            f"Patch folder: {result.get('patch_folder', '')}\n"
+            f"Patch images: {result.get('generated_training_patch_count', 0)}    |    "
+            f"Successful: {result.get('successful_input_count', 0)}    |    "
+            f"Failed: {result.get('failed_input_count', 0)}    |    "
             f"Memory bank: {memory_shape}    |    "
             f"Total time: {float(result.get('total_pipeline_time', 0.0) or 0.0):.2f}s"
+            f"{extra}"
         )
-        self.result_pill.setText("COMPLETED")
-        self.result_pill.setStyleSheet(
-            "background:#e8f6ed; color:#26733a; border-radius:12px; "
-            "padding:0 10px; font:700 8pt 'Segoe UI';"
-        )
+        self._set_result_pill("done", "COMPLETED")
 
     def _show_cloud_placeholder(self) -> None:
         QMessageBox.information(
@@ -1115,7 +1423,7 @@ class NewSKUTrainingPage(QWidget):
 
     def open_output_folder(self) -> None:
         self._store_widget_values()
-        path_text = str(self.states[self.active_role].get("out_path") or "")
+        path_text = str(self.states[self.active_role].get(self._output_key()) or "")
         folder = Path(path_text).expanduser().resolve().parent if path_text else self.media_path
         folder.mkdir(parents=True, exist_ok=True)
         try:
@@ -1128,16 +1436,78 @@ class NewSKUTrainingPage(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "Open Output Folder", str(exc))
 
+    def _request_retrain(self) -> None:
+        """Open the retraining workspace without validating model files here.
+
+        Input validation belongs to the Retraining page when the user starts
+        Inference (Before). This lets the user open the page, inspect/edit the
+        expected paths, and then run the workflow.
+        """
+        if self.is_running:
+            QMessageBox.warning(
+                self,
+                "Retraining",
+                "Wait for the current training operation to finish.",
+            )
+            return
+
+        # All versions use the same existing retraining page. The destination
+        # page is responsible for validating architecture-specific operations.
+        self._store_widget_values()
+        role = self.active_role
+        version = self.training_version
+        state = self.states[role]
+
+        result = self._result_for(role, version)
+        model_path = Path(
+            str(
+                result.get("model_path")
+                or state.get(self._output_key(version))
+                or self._default_output_model(role, version)
+            )
+        ).expanduser().resolve()
+
+        pipeline_names = {
+            "v1": "patchcore_v1",
+            "v2": "dinov2_memory_bank",
+            "v3": "subpatch_v3",
+            "v4": "resnet34_v4",
+        }
+        payload = {
+            "sku_name": self._current_sku_name(),
+            "role": role,
+            "display_name": self.ROLE_INFO[role],
+            "training_version": version,
+            "pipeline": pipeline_names.get(version, version),
+            "model_path": str(model_path),
+            "model_exists": bool(model_path.is_file()),
+            "training_patch_folder": str(
+                result.get("patch_folder")
+                or state.get("raw_train_folder")
+                or ""
+            ),
+        }
+        self.retrainRequested.emit(role, payload)
+
     def _request_continue(self) -> None:
         if self.is_running:
-            QMessageBox.warning(self, "Training", "Wait for the current training to finish.")
+            QMessageBox.warning(
+                self,
+                "Training",
+                "Wait for the current training to finish.",
+            )
             return
+        # Both PatchCore V1 and DINOv2 V2 threshold pipelines are integrated.
         self.continueRequested.emit()
 
     def get_training_assets(self) -> Dict[str, Dict[str, Any]]:
+        """Return the latest trained version for each role for recipe persistence."""
         assets: Dict[str, Dict[str, Any]] = {}
         for role, state in self.states.items():
-            result = dict(state.get("result") or {})
+            version = str(state.get("last_result_version") or "")
+            if version not in self.VERSION_INFO:
+                version = self.training_version
+            result = self._result_for(role, version)
             if result.get("model_path"):
                 assets[role] = result
         return assets

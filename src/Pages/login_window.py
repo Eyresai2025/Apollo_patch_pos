@@ -249,7 +249,10 @@ class LoginWindow(QDialog):
         right_layout.setSpacing(self.s(14))
 
         # -------- FULLCARD MEDIA (GIF / MP4 / IMAGE) --------
-        gif_path = os.path.join(self.media_path, "img", "login_ai.gif")
+        # gif_path = os.path.join(self.media_path, "img", "login_ai.gif")
+
+        PROJECT_ROOT = Path(__file__).resolve().parents[2]
+        gif_path = str(PROJECT_ROOT / "img" / "login_ai.gif")
         mp4_path = os.path.join(self.media_path, "img", "login_ai.mp4")
         jpg_path = os.path.join(self.media_path, "img", "login_ai.jpg")
 

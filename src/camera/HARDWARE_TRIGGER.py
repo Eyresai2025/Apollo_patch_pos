@@ -1923,6 +1923,18 @@ class LineScanCamera:
             }, True)
         return ({"trigger_mode": "Off"}, False)
 
+    def _lab_2k_auto_line_rate(self) -> bool:
+        """Lab-only 2K bypass; never affects production or 4K cameras.
+
+        CAM_LAB_ACTIVE_ONLY is temporarily enabled by the Lab Camera cycle.
+        LAB_2K_AUTO_LINE_RATE defaults to True and can be disabled explicitly.
+        """
+        return (
+            _env_bool("CAM_LAB_ACTIVE_ONLY", False)
+            and int(self.width) == 2048
+            and _env_bool("LAB_2K_AUTO_LINE_RATE", True)
+        )
+
     def _validate_live_profile_readback(self, context: str) -> Dict[str, Any]:
         trigger_expected, trigger_required = self._expected_trigger_readback()
         line_rate_required = bool(
@@ -1960,6 +1972,12 @@ class LineScanCamera:
             "trigger_activation": self._get_node_value("TriggerActivation", None),
             "trigger_mode": self._get_node_value("TriggerMode", None),
         }
+        if self._lab_2k_auto_line_rate():
+            # Firmware-managed 2K line rate is informative, not a requested
+            # writable profile target. All other profile checks remain strict.
+            line_rate_required = False
+            expected["acquisition_line_rate_enable"] = actual["acquisition_line_rate_enable"]
+            expected["acquisition_line_rate"] = actual["acquisition_line_rate"]
         summary = validate_camera_profile_readback(
             expected,
             actual,
@@ -2027,7 +2045,40 @@ class LineScanCamera:
         time.sleep(0.02)
 
         self._last_applied_exposure_target = float(self.exposure_time)
-        if self.acquisition_line_rate_enable and self.acquisition_line_rate > 0:
+        if self._lab_2k_auto_line_rate():
+            # Do not write AcquisitionLineRateEnable or AcquisitionLineRate:
+            # some 2K firmware exposes these as read-only / not implemented.
+            # The current camera-reported rate governs the safe exposure.
+            detected_rate_raw = self._get_node_value("AcquisitionLineRate", None)
+            try:
+                detected_rate = float(detected_rate_raw)
+                if not (0 < detected_rate < float("inf")):
+                    raise ValueError("invalid camera rate")
+            except (TypeError, ValueError):
+                detected_rate = None
+            if detected_rate is None:
+                raise RuntimeError(
+                    f"Lab 2K camera {self.serial_number} did not report a valid "
+                    "AcquisitionLineRate; cannot determine a safe exposure"
+                )
+            safe_exposure = min(
+                float(self.exposure_time),
+                0.95 * (1_000_000.0 / detected_rate),
+            )
+            self._last_applied_exposure_target = safe_exposure
+            if not self._set_node("ExposureTime", safe_exposure):
+                raise RuntimeError(
+                    f"Lab 2K camera {self.serial_number} could not set "
+                    f"safe ExposureTime={safe_exposure:.3f} us"
+                )
+            log(
+                f"[{self.serial_number}] LAB_2K_AUTO_LINE_RATE "
+                f"camera_rate={detected_rate:.3f}Hz "
+                f"requested_exposure={self.exposure_time:.3f}us "
+                f"safe_exposure={safe_exposure:.3f}us "
+                "(rate nodes left unchanged)"
+            )
+        elif self.acquisition_line_rate_enable and self.acquisition_line_rate > 0:
             requested_rate = float(self.acquisition_line_rate)
 
             current_rate_raw = self._get_node_value(
@@ -2960,10 +3011,37 @@ class MultiCameraManager:
         self.camera_roles_by_serial = get_camera_roles_by_serial()
 
         # AP-009: fail early on an impossible physical role mapping before Arena opens devices.
-        mapping_check = validate_camera_role_mapping(
-            self.side_to_camera,
-            shared_inner_bead=SHARED_INNER_BEAD,
-        )
+        # A lab software-trigger run can legitimately enable just one or two
+        # cameras. Production continues to validate the entire five-role map.
+        if _env_bool("CAM_LAB_ACTIVE_ONLY", False):
+            lab_errors = []
+            if not self.side_to_camera:
+                lab_errors.append("No enabled Lab Camera roles with valid serials")
+            serial_roles = {}
+            for role, serial in self.side_to_camera.items():
+                serial = str(serial).strip()
+                if not serial:
+                    lab_errors.append(f"Enabled lab role {role} has no camera serial")
+                elif serial in serial_roles:
+                    previous = serial_roles[serial]
+                    shared_pair = {role, previous} == {"innerwall", "bead"} and SHARED_INNER_BEAD
+                    if not shared_pair:
+                        lab_errors.append(
+                            f"Two enabled lab roles share camera serial {serial}: {previous}, {role}"
+                        )
+                else:
+                    serial_roles[serial] = role
+            mapping_check = {
+                "valid": not lab_errors,
+                "errors": lab_errors,
+                "warnings": [],
+                "physical_count": len(serial_roles),
+            }
+        else:
+            mapping_check = validate_camera_role_mapping(
+                self.side_to_camera,
+                shared_inner_bead=SHARED_INNER_BEAD,
+            )
         log(
             "[CAMERA MAP] "
             + format_camera_role_mapping(self.side_to_camera)

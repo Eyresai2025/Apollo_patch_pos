@@ -1,519 +1,549 @@
-# repeatability_page.py
+"""Responsive Apollo offline Sidewall 1 laser measurement workspace (PyQt5)."""
+from __future__ import annotations
+import json
+import math
 import os
-import shutil
-from datetime import datetime
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
-from PyQt5.QtCore import Qt, QTimer  # type: ignore
-from PyQt5.QtGui import QPixmap  # type: ignore
-from PyQt5.QtWidgets import (  # type: ignore
-    QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel,
-    QPushButton, QProgressBar, QMessageBox, QSizePolicy
-)
+import numpy as np
+from PyQt5.QtCore import Qt, QRectF, QProcess, QProcessEnvironment, QTimer, QPointF
+from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPolygonF, QPixmap, QTextCursor, QPalette, QFont
+from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QScrollArea, QSplitter, QLabel, QPushButton, QLineEdit, QFileDialog, QComboBox,
+    QDoubleSpinBox, QSpinBox, QCheckBox, QGroupBox, QPlainTextEdit, QProgressBar,
+    QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox, QGraphicsView, QGraphicsScene,
+    QSizePolicy, QAbstractItemView, QTabWidget, QFrame)
+from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtCore import QUrl
 
-from src.COMMON.db import insert_repeatability_log
-
-
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
-
-
-def _ensure_dir(path: str) -> str:
-    os.makedirs(path, exist_ok=True)
-    return path
+ROOT = Path(__file__).resolve().parents[1] / 'models' / 'laser_measurement'
 
 
-def _latest_n_images(folder: str, n: int = 4):
-    if not folder or (not os.path.exists(folder)):
-        return []
-    files = [
-        os.path.join(folder, f)
-        for f in os.listdir(folder)
-        if f.lower().endswith(IMAGE_EXTS)
-    ]
-    files.sort(key=os.path.getmtime, reverse=True)
-    return files[:n]
+class ScrollSafeComboBox(QComboBox):
+    """Select with click or keyboard, never by scrolling the settings panel."""
+    def wheelEvent(self, event):
+        event.ignore()
 
 
-def _card():
-    fr = QFrame()
-    fr.setStyleSheet("""
-        QFrame {
-            background: white;
-            border-radius: 14px;
-            border: 1px solid #ececec;
-        }
-    """)
-    return fr
+class ScrollSafeSpinBox(QSpinBox):
+    def wheelEvent(self, event):
+        event.ignore()
 
 
-def _set(dot: QLabel, txt: QLabel, state: str, msg: str):
-    colors = {"ok": "#4CAF50", "warn": "#ff9800", "err": "#f44336", "off": "#666666"}
-    c = colors.get(state, "#666666")
-    dot.setStyleSheet(f"QLabel {{ font: 900 16px 'Segoe UI'; color: {c}; }}")
-    txt.setStyleSheet(f"QLabel {{ font: 800 11px 'Segoe UI'; color: {c}; }}")
-    txt.setText(msg)
+class ScrollSafeDoubleSpinBox(QDoubleSpinBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class NativeViewer(QGraphicsView):
+    """Native image coordinates with bounded, on-demand display sampling."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self.setMinimumSize(120,140)
+        self.setBackgroundBrush(QColor('#F7F8FC'))
+        self.setObjectName('LaserViewer')
+        self.viewport().setAutoFillBackground(True)
+        vp=self.viewport().palette(); vp.setColor(QPalette.Window,QColor('#F7F8FC')); vp.setColor(QPalette.Base,QColor('#F7F8FC')); self.viewport().setPalette(vp)
+        self.setAlignment(Qt.AlignLeft|Qt.AlignTop)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.data = None
+        self.points = []
+        self.saved = []
+        self.drawing = False
+        self.fit_mode = True
+
+    def clear_image(self):
+        self.data = None
+        self.points = []; self.saved = []
+        self.scene().setSceneRect(QRectF())
+        self.viewport().update()
+
+    def load_native(self,path):
+        data = np.load(str(path), mmap_mode='r',allow_pickle=False)
+        if data.ndim != 2 or data.dtype != np.uint8:
+            raise ValueError('Invalid native display cache')
+        self.data = data
+        h,w = data.shape
+        self.scene().setSceneRect(0,0,w,h)
+        self.points = []; self.saved = []
+        self.fit_width()
+
+    def fit_width(self):
+        if self.data is None: return
+        self.fit_mode = True
+        self.resetTransform()
+        scale = min(1.,max(.001,(self.viewport().width()-20)/self.data.shape[1]))
+        self.scale(scale,scale)
+        self.horizontalScrollBar().setValue(0)
+        self.verticalScrollBar().setValue(0)
+        self.viewport().update()
+
+    def zoom(self,factor):
+        if self.data is None: return
+        self.fit_mode = False
+        cur = self.transform().m11()
+        target = max(.001,min(8.,cur*factor))
+        self.scale(target/cur,target/cur)
+        self.viewport().update()
+
+    def wheelEvent(self,event):
+        if event.modifiers() & Qt.ControlModifier:
+            self.zoom(1.25 if event.angleDelta().y()>0 else .8); event.accept()
+        else: super().wheelEvent(event)
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if self.fit_mode and self.data is not None:
+            # Preserve current vertical position across viewport resizing.
+            y = self.mapToScene(self.viewport().rect().center()).y()
+            self.fit_width(); self.centerOn(self.data.shape[1]/2,y)
+
+    def drawBackground(self,painter,rect):
+        super().drawBackground(painter,rect)
+        if self.data is None:
+            # Draw the empty state in viewport coordinates, independent of image zoom.
+            painter.save()
+            painter.resetTransform()
+            area = self.viewport().rect()
+            painter.setPen(QColor('#572386'))
+            font = QFont('Segoe UI', 13); font.setBold(True); painter.setFont(font)
+            painter.drawText(QRectF(12, area.height()/2-38, max(1,area.width()-24), 30), Qt.AlignCenter, 'No image loaded')
+            painter.setFont(QFont('Segoe UI', 10)); painter.setPen(QColor('#64748B'))
+            painter.drawText(QRectF(12, area.height()/2-4, max(1,area.width()-24), 64), Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, 'Select the input files and run a measurement or prepare a crop.')
+            painter.restore()
+            return
+        h,w = self.data.shape
+        x0=max(0,math.floor(rect.left())); y0=max(0,math.floor(rect.top()))
+        x1=min(w,math.ceil(rect.right())); y1=min(h,math.ceil(rect.bottom()))
+        if x1<=x0 or y1<=y0: return
+        # At small zoom use a bounded strided view; at native zoom read actual pixels.
+        step=max(1,int(1/max(.001,self.transform().m11())),math.ceil((x1-x0)/2048),math.ceil((y1-y0)/2048))
+        a=np.ascontiguousarray(self.data[y0:y1:step,x0:x1:step])
+        buffer=a.tobytes()
+        im=QImage(buffer,a.shape[1],a.shape[0],a.shape[1],QImage.Format_Grayscale8)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform,False)
+        painter.drawImage(QRectF(x0,y0,x1-x0,y1-y0),im)
+
+    def drawForeground(self,painter,rect):
+        super().drawForeground(painter,rect)
+        for points,closed,color in [(p,True,'#36dd84') for p in self.saved]+[(self.points,False,'#f7c34e')]:
+            if not points: continue
+            pen=QPen(QColor(color),2); pen.setCosmetic(True); painter.setPen(pen)
+            poly=QPolygonF([QPointF(x,y) for x,y in points])
+            if len(points)>1:
+                if closed: painter.drawPolygon(poly)
+                else: painter.drawPolyline(poly)
+            if not closed:
+                r=3/max(.001,self.transform().m11())
+                for x,y in points: painter.drawEllipse(QPointF(x,y),r,r)
+
+    def set_drawing(self,enabled):
+        self.drawing=enabled
+        self.setDragMode(QGraphicsView.NoDrag if enabled else QGraphicsView.ScrollHandDrag)
+
+    def mousePressEvent(self,event):
+        if self.drawing and self.data is not None:
+            if event.button()==Qt.RightButton:
+                self.undo(); event.accept(); return
+            if event.button()==Qt.LeftButton:
+                p=self.mapToScene(event.pos()); h,w=self.data.shape
+                if 0<=p.x()<w and 0<=p.y()<h:
+                    self.points.append([min(w-1,int(p.x())),min(h-1,int(p.y()))]); self.viewport().update()
+                event.accept(); return
+        super().mousePressEvent(event)
+
+    def undo(self):
+        if self.points: self.points.pop(); self.viewport().update()
+
+    def clear_polygon(self):
+        self.points=[]; self.viewport().update()
 
 
 class RepeatabilityPage(QWidget):
-    """
-    Repeatability page (UI-only + dummy run):
-    - Auto "connect PLC" when page opens.
-    - 1x4 image strip.
-    - Indicators below images.
-    - Start/Stop/Close only.
-    - Only ProgressBar for progress.
-    """
-
-    def __init__(
-        self,
-        media_path: str,
-        raw_dir: str,
-        save_root_dir: str,
-        on_close=None,
-        parent=None
-    ):
+    def __init__(self,media_path:str,raw_dir:str,save_root_dir:str,on_close=None,parent=None):
         super().__init__(parent)
-        self.media_path = media_path
-        self.raw_dir = raw_dir
-        self.save_root_dir = save_root_dir
-        self.on_close = on_close
-
-        self.labels = ["SIDE WALL 1", "SIDE WALL 2", "INNER SIDE", "TOP", "BEAD"]
-        self.img_labels = []
-        self.output_label = None
-
-        # state (reset each time page is created)
-        self.plc_connected = False
-        self.running = False
-        self.target_cycles = 10
-        self.current_cycle = 0
-
+        self.media_path=media_path; self.raw_dir=raw_dir; self.save_root_dir=save_root_dir; self.on_close=on_close
+        self.run_dir=None; self.config_path=None; self.stage=None; self.stats=[]; self.records=[]; self.cancelled=False
+        self.process=QProcess(self)
+        self.process.setProcessChannelMode(QProcess.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self._read_output)
+        self.process.finished.connect(self._finished)
+        self.process.errorOccurred.connect(self._process_error)
+        QApplication.instance().aboutToQuit.connect(self.shutdown)
+        self.setMinimumSize(0,0)
+        self.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
         self._build_ui()
+        self._mode_changed()
 
-        # auto preview refresh
-        self.preview_timer = QTimer(self)
-        self.preview_timer.timeout.connect(self.refresh_preview_only)
-        self.preview_timer.start(1500)
+    def _button(self,text,action,primary=False):
+        b=QPushButton(text); b.clicked.connect(action)
+        b.setProperty('primary',primary); b.setCursor(Qt.PointingHandCursor); return b
 
-        # run timer (dummy cycle simulation)
-        self.run_timer = QTimer(self)
-        self.run_timer.timeout.connect(self._tick_run)
+    def _scroll(self,content):
+        s=QScrollArea(); s.setWidgetResizable(True); s.setFrameShape(QScrollArea.NoFrame)
+        s.setObjectName('LaserScroll'); s.setWidget(content); s.setMinimumSize(0,0); s.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored)
+        return s
 
-        # AUTO CONNECT PLC on open
-        self._auto_connect_plc()
-        
-    def reset_page(self, refresh_preview: bool = True):
-        # stop run timer
-        if hasattr(self, "run_timer") and self.run_timer.isActive():
-            self.run_timer.stop()
+    def _group(self,title):
+        g=QGroupBox(title); l=QFormLayout(g); l.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        l.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow); l.setContentsMargins(12,14,12,12); l.setHorizontalSpacing(10); l.setVerticalSpacing(8); return g,l
 
-        self.running = False
-        self.current_cycle = 0
+    def _path(self,form,label,filter='',folder=False):
+        w=QWidget(); outer=QVBoxLayout(w); outer.setContentsMargins(0,0,0,0); outer.setSpacing(4); outer.addWidget(QLabel(label))
+        l=QHBoxLayout(); l.setContentsMargins(0,0,0,0); l.setSpacing(5); outer.addLayout(l)
+        e=QLineEdit(); e.setPlaceholderText('Select folder…' if folder else 'Select file…'); e.textChanged.connect(e.setToolTip); e.setMinimumWidth(0); e.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        def browse():
+            start=e.text().strip() or str(self.raw_dir or self.media_path)
+            result=QFileDialog.getExistingDirectory(self,label,start) if folder else QFileDialog.getOpenFileName(self,label,start,filter)[0]
+            if result: e.setText(result)
+        b=self._button('Browse',browse); l.addWidget(e,1); l.addWidget(b); form.addRow(w)
+        return e,w
 
-        # reset progress
-        self.pbar.setValue(0)
-        self.progress_txt.setText(f"Progress: 0/{self.target_cycles}")
+    def _double(self,form,label,val,lo,hi,dec=2):
+        w=ScrollSafeDoubleSpinBox(); w.setDecimals(dec); w.setRange(lo,hi); w.setValue(val); w.setMinimumWidth(0); form.addRow(label,w); return w
 
-        # reset images to blank
-        for lbl in self.img_labels:
-            lbl.setPixmap(QPixmap())
-            lbl.setText("🖼️")
+    def _int(self,form,label,val,lo,hi):
+        w=ScrollSafeSpinBox(); w.setRange(lo,hi); w.setValue(val); w.setMinimumWidth(0); form.addRow(label,w); return w
 
-        # reset buttons
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-
-        # reset indicators (THIS IS WHAT YOU ARE MISSING)
-        _set(self.model_dot, self.model_txt, "off", "IDLE")
-        _set(self.db_dot, self.db_txt, "off", "IDLE")
-
-        # re-auto connect PLC + Camera indicator (so it always shows connected/ready fresh)
-        self._auto_connect_plc()
-
-        if refresh_preview:
-            self.refresh_preview_only()
-
-
-    # ---------------- UI ----------------
     def _build_ui(self):
-        self.setStyleSheet("QWidget { background-color: #f5f5f5; }")
-        root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
-
-        # Header strip
-        head = QFrame()
-        head.setStyleSheet("QFrame{ background:#571c86; border-radius:12px; }")
-        hl = QHBoxLayout(head)
-        hl.setContentsMargins(16, 10, 16, 10)
-
-        title = QLabel("Repeatability")
-        title.setStyleSheet("font: 900 13px 'Segoe UI'; color:white;")
-        hl.addWidget(title)
-        hl.addStretch()
-
-        mode = QLabel("• Simulation Mode")
-        mode.setStyleSheet("font: 900 11px 'Segoe UI'; color:#ffcc66;")
-        hl.addWidget(mode)
-
-        root.addWidget(head)
-
-        # ======================
-        # 1x4 image strip
-        # ======================
-        images_wrap = _card()
-        images_l = QVBoxLayout(images_wrap)
-        images_l.setContentsMargins(8, 8, 8, 8)
-        images_l.setSpacing(6)
-
-        row = QHBoxLayout()
-        row.setSpacing(6)
-
-        for i in range(len(self.labels)):
-            card = _card()
-            card_l = QVBoxLayout(card)
-            card_l.setContentsMargins(6, 6, 6, 6)
-            card_l.setSpacing(4)
-
-            t = QLabel(self.labels[i])
-            t.setAlignment(Qt.AlignCenter)
-            t.setStyleSheet("font: 900 11px 'Segoe UI'; color:#571c86;")
-            card_l.addWidget(t)
-
-            img = QLabel("🖼️")
-            img.setAlignment(Qt.AlignCenter)
-            img.setMinimumHeight(260)
-            img.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            img.setStyleSheet("""
-                QLabel {
-                    background:#ffffff;
-                    border: 1px solid #eeeeee;
-                    border-radius: 12px;
-                    font: 900 28px 'Segoe UI';
-                    color:#bbb;
-                }
-            """)
-            card_l.addWidget(img, 1)
-            self.img_labels.append(img)
-
-            row.addWidget(card)
-
-        images_l.addLayout(row)
-        root.addWidget(images_wrap, 1)
-
-        # ======================
-        # Indicators BELOW images
-        # ======================
-        ind_wrap = _card()
-        ind_l = QHBoxLayout(ind_wrap)
-        ind_l.setContentsMargins(14, 10, 14, 10)
-        ind_l.setSpacing(18)
-
-        def indicator(name):
-            box = QFrame()
-            bl = QHBoxLayout(box)
-            bl.setContentsMargins(0, 0, 0, 0)
-            bl.setSpacing(8)
-
-            dot = QLabel("●")
-            dot.setStyleSheet("QLabel { font:900 16px 'Segoe UI'; color:#666; }")
-            txt = QLabel("IDLE")
-            txt.setStyleSheet("QLabel { font:800 11px 'Segoe UI'; color:#666; }")
-
-            nm = QLabel(name)
-            nm.setStyleSheet("font: 900 11px 'Segoe UI'; color:#222;")
-
-            bl.addWidget(nm)
-            bl.addSpacing(6)
-            bl.addWidget(dot)
-            bl.addWidget(txt)
-            bl.addStretch()
-            return box, dot, txt
-
-        plc_box, self.plc_dot, self.plc_txt = indicator("PLC")
-        cam_box, self.cam_dot, self.cam_txt = indicator("CAMERA")
-        model_box, self.model_dot, self.model_txt = indicator("MODELS")
-        db_box, self.db_dot, self.db_txt = indicator("POSTGRESQL")
-
-        ind_l.addWidget(plc_box, 1)
-        ind_l.addWidget(cam_box, 1)
-        ind_l.addWidget(model_box, 1)
-        ind_l.addWidget(db_box, 1)
-
-        root.addWidget(ind_wrap)
-
-        # ======================
-        # Buttons + Progress bar
-        # ======================
-        bottom = QFrame()
-        bottom_l = QHBoxLayout(bottom)
-        bottom_l.setContentsMargins(0, 0, 0, 0)
-        bottom_l.setSpacing(10)
-
-        def mkbtn(text, primary=False):
-            b = QPushButton(text)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setFixedHeight(40)
-            if primary:
-                b.setStyleSheet("""
-                    QPushButton {
-                        background:#571c86; color:white; border:none;
-                        border-radius:12px; font: 900 12px 'Segoe UI';
-                        padding: 0 18px;
-                    }
-                    QPushButton:hover { background:#6b2aa3; }
-                    QPushButton:disabled { background:#b8a6c9; }
-                """)
-            else:
-                b.setStyleSheet("""
-                    QPushButton {
-                        background: rgba(87,28,134,18);
-                        color:#571c86;
-                        border: 1px solid rgba(87,28,134,120);
-                        border-radius:12px;
-                        font: 900 12px 'Segoe UI';
-                        padding: 0 18px;
-                    }
-                    QPushButton:hover { background: rgba(87,28,134,35); }
-                    QPushButton:disabled { color:#999; border-color:#ddd; }
-                """)
-            return b
-
-        self.btn_start = mkbtn("Start", primary=True)
-        self.btn_start.clicked.connect(self.start_repeatability)
-        bottom_l.addWidget(self.btn_start)
-
-        self.btn_stop = mkbtn("Stop", primary=False)
-        self.btn_stop.clicked.connect(self.stop_repeatability)
-        self.btn_stop.setEnabled(False)
-        bottom_l.addWidget(self.btn_stop)
-
-        bottom_l.addStretch()
-
-        self.btn_close = mkbtn("Close", primary=False)
-        self.btn_close.clicked.connect(self.close_page)
-        bottom_l.addWidget(self.btn_close)
-
-        root.addWidget(bottom)
-
-        # progress bar + progress text
-        pwrap = _card()
-        pl = QHBoxLayout(pwrap)
-        pl.setContentsMargins(12, 10, 12, 10)
-        pl.setSpacing(10)
-
-        self.progress_txt = QLabel("Progress: 0/10")
-        self.progress_txt.setStyleSheet("font: 900 11px 'Segoe UI'; color:#333;")
-        pl.addWidget(self.progress_txt)
-
-        self.pbar = QProgressBar()
-        self.pbar.setRange(0, 100)
-        self.pbar.setValue(0)
-        self.pbar.setTextVisible(False)
-        self.pbar.setFixedHeight(10)
-        self.pbar.setStyleSheet("""
-            QProgressBar { background:#eee; border-radius:5px; }
-            QProgressBar::chunk { background:#4CAF50; border-radius:5px; }
+        self.setObjectName('LaserMeasurementPage')
+        # Explicit palette plus local QSS: do not inherit black tab/viewport colors.
+        pal=self.palette()
+        for role,color in [(QPalette.Window,'#F3F5F9'),(QPalette.Base,'#FFFFFF'),(QPalette.AlternateBase,'#F8F9FC'),(QPalette.Text,'#253047'),(QPalette.WindowText,'#253047'),(QPalette.Button,'#FFFFFF'),(QPalette.ButtonText,'#572386'),(QPalette.Highlight,'#E9DDF8'),(QPalette.HighlightedText,'#45206A')]:
+            pal.setColor(role,QColor(color))
+        self.setPalette(pal)
+        self.setStyleSheet("""
+        QWidget#LaserMeasurementPage {background:#F3F5F9;color:#253047;font-family:'Segoe UI';font-size:12px;}
+        QWidget#LaserSettings, QWidget#LaserWorkspace {background:#F3F5F9;}
+        QFrame#LaserCard {background:#FFFFFF;border:1px solid #E0E5EE;border-radius:10px;}
+        QFrame#LaserActionBar {background:#FFFFFF;border:1px solid #E0E5EE;border-radius:10px;}
+        QLabel {color:#253047;background:transparent;border:none;font-size:12px;}
+        QLabel#LaserTitle {font-size:23px;font-weight:700;color:#48206D;}
+        QLabel#LaserSubtitle {font-size:12px;color:#64748B;}
+        QLabel#LaserSection {font-size:15px;font-weight:700;color:#48206D;}
+        QLabel#LaserStatus {background:#F2EBFA;color:#51247C;border-radius:6px;padding:6px 9px;font-weight:600;}
+        QLabel#LaserNote {background:#F1EDF9;color:#59436E;border-radius:6px;padding:8px;}
+        QLabel#LaserPreview {background:#F7F8FC;color:#64748B;border:1px solid #E1E5ED;border-radius:6px;padding:8px;}
+        QGroupBox {background:#FFFFFF;border:1px solid #E0E5EE;border-radius:9px;margin-top:12px;padding:5px;}
+        QGroupBox::title {subcontrol-origin:margin;left:10px;padding:0 5px;color:#572386;background:#F3F5F9;font-size:12px;font-weight:700;}
+        QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox {background:#FFFFFF;color:#253047;border:1px solid #D6DCE7;border-radius:6px;padding:5px 7px;min-height:22px;selection-background-color:#E9DDF8;selection-color:#48206D;}
+        QLineEdit:focus,QComboBox:focus,QSpinBox:focus,QDoubleSpinBox:focus {border:1px solid #8652C6;}
+        QLineEdit:disabled,QComboBox:disabled,QSpinBox:disabled,QDoubleSpinBox:disabled {background:#F2F4F7;color:#7C8596;}
+        QComboBox QAbstractItemView {background:#FFFFFF;color:#253047;border:1px solid #D6DCE7;selection-background-color:#E9DDF8;selection-color:#48206D;}
+        QCheckBox {color:#253047;background:transparent;spacing:6px;}
+        QCheckBox:disabled {color:#8791A1;}
+        QPushButton {background:#FFFFFF;color:#572386;border:1px solid #D6C5E9;border-radius:6px;padding:6px 10px;min-height:20px;font-weight:600;}
+        QPushButton:hover {background:#F3EDFC;border-color:#9E78CE;}
+        QPushButton[primary="true"] {background:#6423A2;color:white;border-color:#6423A2;font-weight:700;}
+        QPushButton[primary="true"]:hover {background:#7534B4;border-color:#7534B4;}
+        QPushButton:disabled {color:#9299A6;background:#F1F3F7;border-color:#E1E5ED;}
+        QGraphicsView#LaserViewer {background:#F7F8FC;border:1px solid #DDE3EE;border-radius:6px;}
+        QScrollArea#LaserScroll, QScrollArea#LaserScroll > QWidget > QWidget {background:#F3F5F9;border:none;}
+        QSplitter::handle {background:#DDE3EE;border-radius:2px;}
+        QSplitter::handle:horizontal {width:5px;}
+        QSplitter::handle:vertical {height:5px;}
+        QTabWidget {background:#FFFFFF;}
+        QTabWidget::pane {background:#FFFFFF;border:1px solid #E0E5EE;border-radius:6px;top:-1px;}
+        QTabBar {background:#FFFFFF;border:none;}
+        QTabBar::tab {background:#F2F4F8;color:#586579;border:1px solid #E0E5EE;border-bottom:none;padding:8px 16px;margin-right:4px;border-top-left-radius:6px;border-top-right-radius:6px;font-weight:600;min-width:118px;}
+        QTabBar::tab:selected {background:#EDE4FA;color:#572386;border-color:#D9C6EE;}
+        QTabBar::tab:hover {background:#F3EDFC;color:#572386;}
+        QWidget#LaserDefectPanel {background:#FFFFFF;}
+        QHeaderView {background:#F2EDF9;color:#572386;}
+        QHeaderView::section {background:#F2EDF9;color:#572386;padding:7px 5px;border:none;border-bottom:1px solid #E0E5EE;font-weight:600;}
+        QTableWidget,QPlainTextEdit {background:#FFFFFF;color:#253047;alternate-background-color:#F8FAFC;border:1px solid #E0E5EE;border-radius:5px;gridline-color:#EDF0F5;selection-background-color:#EDE4FA;selection-color:#48206D;}
+        QPlainTextEdit {font-family:Consolas;font-size:11px;}
+        QProgressBar {background:#EEF1F6;color:#475569;border:1px solid #E0E5EE;border-radius:5px;text-align:center;min-height:16px;}
+        QProgressBar::chunk {background:#B894E4;border-radius:4px;}
+        QScrollBar:vertical {background:#F1F3F7;width:11px;margin:0;border:none;}
+        QScrollBar:horizontal {background:#F1F3F7;height:11px;margin:0;border:none;}
+        QScrollBar::handle:vertical,QScrollBar::handle:horizontal {background:#C4CBD8;border-radius:5px;min-height:22px;min-width:22px;}
+        QScrollBar::handle:vertical:hover,QScrollBar::handle:horizontal:hover {background:#A99ABE;}
+        QScrollBar::add-line,QScrollBar::sub-line {height:0px;width:0px;}
+        QScrollBar::add-page,QScrollBar::sub-page {background:transparent;}
         """)
-        pl.addWidget(self.pbar, 1)
+        root=QVBoxLayout(self); root.setContentsMargins(12,10,12,10); root.setSpacing(9)
+        title=QLabel('Laser Measurement'); title.setObjectName('LaserTitle'); title.setWordWrap(True); root.addWidget(title)
+        subtitle=QLabel('Sidewall 1  |  Offline 3D defect analysis'); subtitle.setObjectName('LaserSubtitle'); subtitle.setWordWrap(True); root.addWidget(subtitle)
+        self.status=QLabel('Ready • Offline engineering measurements'); self.status.setObjectName('LaserStatus'); self.status.setWordWrap(True); root.addWidget(self.status)
+        self.splitter=QSplitter(Qt.Horizontal); self.splitter.setChildrenCollapsible(False); root.addWidget(self.splitter,1)
+        settings=QWidget(); settings.setObjectName('LaserSettings'); sl=QVBoxLayout(settings); sl.setContentsMargins(2,2,7,2); sl.setSpacing(9)
+        setup=QLabel('Measurement setup'); setup.setObjectName('LaserSection'); sl.addWidget(setup)
+        mode_group,mf=self._group('Workflow'); self.mode=ScrollSafeComboBox(); self.mode.addItems(['Automatic (YOLO)','Manual polygon']); mf.addRow('Mode',self.mode); self.mode.currentIndexChanged.connect(self._mode_changed); sl.addWidget(mode_group)
+        inp,f=self._group('Input files')
+        self.image,_=self._path(f,'Reflectance image','Reflectance (*.png *.tif *.tiff);;All files (*)')
+        self.ply,_=self._path(f,'Point cloud','PLY (*.ply)')
+        self.recipe,_=self._path(f,'R crop recipe','JSON (*.json)')
+        self.template,_=self._path(f,'R template (optional)','Images (*.png *.jpg *.tif *.bmp)')
+        self.calibration,self.cal_row=self._path(f,'Radius calibration','JSON (*.json)')
+        self.model,self.model_row=self._path(f,'YOLO weights','YOLO (*.pt)')
+        self.output,_=self._path(f,'Output folder',folder=True); self.output.setText(str(Path(self.save_root_dir)/'Laser_Measurements')); sl.addWidget(inp)
+        g,f=self._group('Capture / calibration')
+        self.rate=self._double(f,'Profile rate (Hz)',7340,.01,1000000)
+        self.rpm=self._double(f,'Tyre RPM',60,.01,10000)
+        self.radius_mode=ScrollSafeComboBox(); self.radius_mode.addItems(['Calibration map','Manual radius']); f.addRow('Radius mode',self.radius_mode)
+        self.radius=self._double(f,'Manual radius (mm)',241.696,.001,100000,3)
+        self.auto_offset=QCheckBox('Infer X offset automatically'); self.auto_offset.setChecked(True); f.addRow(self.auto_offset)
+        self.offset=self._int(f,'Manual X offset (columns)',0,0,1000000); self.auto_offset.toggled.connect(lambda on:self.offset.setEnabled(not on)); self.offset.setEnabled(False)
+        self.radius_mode.currentIndexChanged.connect(self._radius_changed); sl.addWidget(g)
+        self.yolo_group,f=self._group('YOLO settings')
+        self.conf=self._double(f,'Confidence',.25,.01,.99)
+        self.iou=self._double(f,'NMS IoU',.5,.01,.99)
+        self.imgsz=self._int(f,'Inference size',640,64,4096)
+        self.tw=self._int(f,'Tile width',640,64,8192); self.th=self._int(f,'Tile height',640,64,8192)
+        self.overlap=self._double(f,'Tile overlap',.2,0,.89)
+        self.mask=self._double(f,'Mask threshold',.5,.01,.99)
+        self.refine=QCheckBox('Enable mask refinement'); f.addRow(self.refine)
+        self.device=ScrollSafeComboBox(); self.device.addItems(['Auto','CPU','CUDA:0']); f.addRow('Device',self.device); sl.addWidget(self.yolo_group)
+        note=QLabel('Image and PLY must come from the same capture. Verify RPM, profile rate and calibration before running. V2 laser crop is not validated.'); note.setObjectName('LaserNote'); note.setWordWrap(True); sl.addWidget(note); sl.addStretch(1)
+        self.settings=settings; self.settings_scroll=self._scroll(settings); self.splitter.addWidget(self.settings_scroll)
+        workspace=QWidget(); workspace.setObjectName('LaserWorkspace'); wl=QVBoxLayout(workspace); wl.setContentsMargins(4,2,2,2); wl.setSpacing(9)
+        # Workspace cards keep their own light surfaces and resize independently.
+        viewer_card=QFrame(); viewer_card.setObjectName('LaserCard'); vl=QVBoxLayout(viewer_card); vl.setContentsMargins(10,9,10,9); vl.setSpacing(7)
+        heading=QLabel('Image workspace'); heading.setObjectName('LaserSection'); vl.addWidget(heading)
+        self.viewer=NativeViewer(); self.viewer.setMinimumHeight(145)
+        controls=QHBoxLayout(); self.draw=QCheckBox('Draw polygon'); self.draw.toggled.connect(self.viewer.set_drawing)
+        controls.addWidget(self.draw); controls.addStretch(1); controls.addWidget(self._button('Fit width',self.viewer.fit_width)); controls.addWidget(self._button('+',lambda:self.viewer.zoom(1.25))); controls.addWidget(self._button('−',lambda:self.viewer.zoom(.8)))
+        vl.addLayout(controls); vl.addWidget(self.viewer,1)
+        self.poly_controls=QWidget(); poly=QHBoxLayout(self.poly_controls); poly.setContentsMargins(0,0,0,0); poly.setSpacing(6)
+        self.undo_btn=self._button('Undo',self.viewer.undo); self.clear_btn=self._button('Clear',self.viewer.clear_polygon); self.save_btn=self._button('Save polygon',self._save_polygon,True)
+        for b in (self.undo_btn,self.clear_btn,self.save_btn): poly.addWidget(b)
+        vl.addWidget(self.poly_controls)
+        self.hint=QLabel('Fit width or use Ctrl + wheel to zoom.'); self.hint.setObjectName('LaserSubtitle'); self.hint.setWordWrap(True); vl.addWidget(self.hint)
+        results_card=QFrame(); results_card.setObjectName('LaserCard'); rl=QVBoxLayout(results_card); rl.setContentsMargins(10,9,10,9); rl.setSpacing(7)
+        heading=QLabel('Measurement results'); heading.setObjectName('LaserSection'); rl.addWidget(heading)
+        self.result_overview=QLabel('No measurements yet'); self.result_overview.setObjectName('LaserSubtitle'); self.result_overview.setWordWrap(True); rl.addWidget(self.result_overview)
+        self.tabs=QTabWidget(); self.tabs.setMinimumHeight(145); self.tabs.setUsesScrollButtons(False); self.tabs.setDocumentMode(False); self.tabs.tabBar().setExpanding(False); self.tabs.tabBar().setElideMode(Qt.ElideNone); self.tabs.currentChanged.connect(lambda _: QTimer.singleShot(0,self._scale_preview) if hasattr(self,'preview_pixmap') else None)
+        self.table=QTableWidget(0,7); self.table.setHorizontalHeaderLabels(['Defect','Source','Width (mm)','Length (mm)','Depth (mm)','Quality','Status']); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); self.table.horizontalHeader().setStretchLastSection(True); self.table.horizontalHeader().setMinimumHeight(34); self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel); self.table.setEditTriggers(QAbstractItemView.NoEditTriggers); self.table.setSelectionBehavior(QAbstractItemView.SelectRows); self.table.setAlternatingRowColors(True); self.table.setShowGrid(False); self.table.verticalHeader().hide(); self.table.verticalHeader().setDefaultSectionSize(30)
+        for i,width in enumerate([84,98,114,118,112,138,230]): self.table.setColumnWidth(i,width)
+        self.table.cellDoubleClicked.connect(self._open_result); self.table.currentCellChanged.connect(self._select_result); self.tabs.addTab(self.table,'Results')
+        preview=QWidget(); preview.setObjectName('LaserDefectPanel'); pl=QVBoxLayout(preview); pl.setContentsMargins(7,7,7,7); self.preview_kind=ScrollSafeComboBox(); self.preview_kind.addItems(['Full defect crop','Defect zoom','Subpixel edge overlay','Depth map','YOLO overlay']); self.preview_kind.currentIndexChanged.connect(self._update_preview); pl.addWidget(self.preview_kind)
+        self.preview_label=QLabel('Select a measured defect in Results.'); self.preview_label.setObjectName('LaserPreview'); self.preview_label.setAlignment(Qt.AlignCenter); self.preview_label.setWordWrap(True); self.preview_label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored); pl.addWidget(self.preview_label,1); self.preview_pixmap=QPixmap(); self.tabs.addTab(preview,'Defect views')
+        self.log=QPlainTextEdit(); self.log.setReadOnly(True); self.log.setPlaceholderText('Processing messages will appear here when a run starts.'); self.log.document().setMaximumBlockCount(5000); self.tabs.addTab(self.log,'Processing log')
+        rl.addWidget(self.tabs,1)
+        self.result_splitter=QSplitter(Qt.Vertical); self.result_splitter.setChildrenCollapsible(False); self.result_splitter.addWidget(viewer_card); self.result_splitter.addWidget(results_card); self.result_splitter.setStretchFactor(0,3); self.result_splitter.setStretchFactor(1,2); wl.addWidget(self.result_splitter,1)
+        self.workspace_scroll=self._scroll(workspace); self.splitter.addWidget(self.workspace_scroll); self.splitter.setStretchFactor(0,0); self.splitter.setStretchFactor(1,1)
+        action_card=QFrame(); action_card.setObjectName('LaserActionBar'); action_layout=QVBoxLayout(action_card); action_layout.setContentsMargins(12,10,12,10); action_layout.setSpacing(8)
+        self.progress=QProgressBar(); self.progress.setRange(0,1); self.progress.setValue(0); self.progress.setFormat('Idle'); self.progress.setFixedHeight(18); action_layout.addWidget(self.progress)
+        r=QHBoxLayout(); r.setSpacing(8); self.start=self._button('Run automatic',self._start,True); self.measure=self._button('Measure polygons',self._measure,True); self.cancel=self._button('Stop',self._cancel)
+        self.start.setMinimumWidth(180); self.measure.setMinimumWidth(180); self.cancel.setMinimumWidth(110)
+        self.start.setMaximumWidth(220); self.measure.setMaximumWidth(220); self.cancel.setMaximumWidth(140)
+        r.addStretch(1); r.addWidget(self.start); r.addWidget(self.measure); r.addWidget(self.cancel); r.addStretch(1)
+        action_layout.addLayout(r); r2=QHBoxLayout(); r2.setSpacing(8); r2.addStretch(1); self.open_btn=self._button('Open outputs',self._open_outputs); self.close_btn=self._button('Close',self.close_page); self.open_btn.setMinimumWidth(130); self.close_btn.setMinimumWidth(100); self.open_btn.setMaximumWidth(160); self.close_btn.setMaximumWidth(120); r2.addWidget(self.open_btn); r2.addWidget(self.close_btn); action_layout.addLayout(r2)
+        root.addWidget(action_card)
+        self._radius_changed(); self._sync(); QTimer.singleShot(0,self._responsive)
 
-        root.addWidget(pwrap)
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if hasattr(self,'splitter'): self._responsive()
+        if hasattr(self,'preview_pixmap'): self._scale_preview()
 
-        self.pbar.setRange(0, 100)
-        self.pbar.setValue(0)
-        self.pbar.setTextVisible(False)
-        self.pbar.setFixedHeight(10)
-        self.pbar.setStyleSheet("""
-            QProgressBar { background:#eee; border-radius:5px; }
-            QProgressBar::chunk { background:#4CAF50; border-radius:5px; }
-        """)
-        pl.addWidget(self.pbar, 1)
-        root.addWidget(pwrap)
+    def _responsive(self):
+        # Page width is the available content width after Apollo's sidebar.
+        desired=Qt.Vertical if self.width()<740 else Qt.Horizontal
+        if self.splitter.orientation()!=desired:
+            self.splitter.setOrientation(desired)
+        if not getattr(self,'_sized',False) or getattr(self,'_orientation',None)!=desired:
+            self._orientation=desired; self._sized=True
+            if desired==Qt.Horizontal: self.splitter.setSizes([min(405,max(285,self.width()//3)),max(240,self.width()-390)])
+            else: self.splitter.setSizes([max(140,self.height()//3),max(200,self.height()//2)])
 
-        # initial status
-        _set(self.plc_dot, self.plc_txt, "off", "DISCONNECTED")
-        _set(self.cam_dot, self.cam_txt, "off", "WAITING")
-        _set(self.model_dot, self.model_txt, "off", "IDLE")
-        _set(self.db_dot, self.db_txt, "off", "IDLE")
+    def _radius_changed(self,*_):
+        manual=self.radius_mode.currentIndex()==1
+        self.radius.setEnabled(manual); self.cal_row.setEnabled(not manual)
 
-        self.refresh_preview_only()
+    def _mode_changed(self,*_):
+        if not hasattr(self,'start'): return
+        auto=self.mode.currentIndex()==0
+        self.yolo_group.setVisible(auto); self.model_row.setVisible(auto); self.poly_controls.setVisible(not auto); self.draw.setVisible(not auto)
+        self.hint.setText('Fit width or use Ctrl + wheel to zoom.' if auto else 'Ctrl + wheel zooms; uncheck Draw polygon to pan. Right-click undoes the last point.')
+        self.start.setText('Run automatic' if auto else 'Prepare crop')
+        self.draw.setChecked(False); self._sync()
 
-    # ---------------- AUTO CONNECT PLC ----------------
-    def _auto_connect_plc(self):
-        # dummy connect
-        self.plc_connected = True
-        _set(self.plc_dot, self.plc_txt, "ok", "CONNECTED")
-        _set(self.cam_dot, self.cam_txt, "warn", "READY")
-        _set(self.model_dot, self.model_txt, "off", "IDLE")
-        _set(self.db_dot, self.db_txt, "off", "IDLE")
+    def _sync(self):
+        busy=self.process.state()!=QProcess.NotRunning or self.stage is not None
+        manual=self.mode.currentIndex()==1
+        ready=manual and not busy and self.viewer.data is not None and self.run_dir is not None and getattr(self,'run_mode',None)=='crop' and getattr(self,'crop_ready',False)
+        self.settings.setEnabled(not busy); self.start.setEnabled(not busy); self.cancel.setEnabled(busy)
+        self.draw.setEnabled(ready); self.undo_btn.setEnabled(ready); self.clear_btn.setEnabled(ready); self.save_btn.setEnabled(ready)
+        self.measure.setVisible(manual); self.measure.setEnabled(ready and bool(self.stats)); self.open_btn.setEnabled(self.run_dir is not None)
+        if not ready: self.draw.setChecked(False)
 
-        insert_repeatability_log({
-            "event": "plc_connected_auto",
-            "created_at": datetime.utcnow(),
-        })
+    def _config(self):
+        cfg=json.loads((ROOT/'pipeline_config.json').read_text(encoding='utf-8'))
+        paths={'input_reflectance':self.image,'input_ply':self.ply,'crop_recipe':self.recipe,'template_image':self.template,'radius_calibration':self.calibration,'segmentation_model':self.model}
+        required={'input_reflectance','input_ply','crop_recipe'}
+        if self.radius_mode.currentIndex()==0: required.add('radius_calibration')
+        if self.mode.currentIndex()==0: required.add('segmentation_model')
+        for key,e in paths.items():
+            raw=e.text().strip(); active=key not in ('radius_calibration','segmentation_model') or key in required
+            if key in required and not raw: raise ValueError(f'Select {key.replace("_"," ")}.')
+            if raw and active and not Path(raw).expanduser().is_file(): raise FileNotFoundError(raw)
+            cfg[key]=str(Path(raw).expanduser().resolve()) if raw and active else ''
+        out=self.output.text().strip()
+        if not out: raise ValueError('Select an output folder.')
+        cfg.update(profile_rate_hz=self.rate.value(),tyre_rpm=self.rpm.value(),y_radius_mode='manual' if self.radius_mode.currentIndex()==1 else 'calibration_map',manual_radius_mm=self.radius.value(),manual_x_left_offset_cols=None if self.auto_offset.isChecked() else self.offset.value())
+        seg=cfg['segmentation']; seg.update(confidence=self.conf.value(),nms_iou=self.iou.value(),imgsz=self.imgsz.value(),tile_width=self.tw.value(),tile_height=self.th.value(),tile_overlap=self.overlap.value(),mask_threshold=self.mask.value(),device=[None,'cpu','0'][self.device.currentIndex()]); seg['refinement']['enabled']=self.refine.isChecked()
+        cfg['output_dir']=str(Path(out).expanduser().resolve())
+        return cfg
 
-    # ---------------- actions ----------------
-    def start_repeatability(self):
-        if not self.plc_connected:
-            QMessageBox.warning(self, "PLC", "PLC not connected.")
-            return
+    def _start(self):
+        if self.stage: return
+        try:
+            cfg=self._config(); self.config_snapshot=json.dumps(cfg,sort_keys=True); run=Path(cfg['output_dir'])/('laser_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:8]); run.mkdir(parents=True,exist_ok=False); cfg['output_dir']=str(run); path=run/'apollo_config.json'; path.write_text(json.dumps(cfg,indent=2),encoding='utf-8')
+            self.viewer.clear_image(); self.stats=[]; self.records=[]; self.result_overview.setText('No measurements yet'); self.table.setRowCount(0); self.log.clear(); self.preview_pixmap=QPixmap(); self.preview_label.setText('Select a measured defect in Results.'); self.preview_label.setPixmap(QPixmap())
+            self.crop_ready=False; self.run_dir=run; self.config_path=path; self.run_mode='all' if self.mode.currentIndex()==0 else 'crop'; self._launch(self.run_mode)
+        except Exception as exc: QMessageBox.warning(self,'Laser input error',str(exc))
 
-        reply = QMessageBox.question(
-            self,
-            "Instruction",
-            "Run the Master Tyre for 10 times to check Model Efficiency.\n\nContinue?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
-        )
-        if reply != QMessageBox.Yes:
-            return
+    def _launch(self,stage):
+        if self.stage or self.process.state()!=QProcess.NotRunning: return
+        if getattr(sys,'frozen',False):
+            QMessageBox.warning(self,'Python worker','Run Apollo from its Python environment. A frozen EXE needs a separately packaged laser worker.'); return
+        self.stage=stage; self.cancelled=False
+        args=['-u',str(ROOT/'laser_service.py'),'--config',str(self.config_path),'--mode',stage]
+        if stage=='measure':
+            for p in self.stats: args+=['--stats',str(p)]
+        env=QProcessEnvironment.systemEnvironment(); env.insert('PYTHONUNBUFFERED','1'); env.insert('MPLBACKEND','Agg'); env.insert('PYTHONIOENCODING','utf-8'); self.process.setProcessEnvironment(env)
+        self.process.setWorkingDirectory(str(ROOT)); self.progress.setRange(0,0); self.progress.setFormat('Processing…'); self.status.setText(f'Running {stage} • {self.run_dir.name}'); self._sync()
+        self.tabs.setCurrentWidget(self.log)
+        self.process.start(sys.executable,args)
 
-        # reset progress
-        self.running = True
-        self.current_cycle = 0
-        self.pbar.setValue(0)
-        self.progress_txt.setText(f"Progress: 0/{self.target_cycles}")
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-
-        _set(self.model_dot, self.model_txt, "warn", "RUNNING...")
-        _set(self.db_dot, self.db_txt, "warn", "LOGGING...")
-
-        insert_repeatability_log({
-            "event": "repeatability_started",
-            "target_cycles": self.target_cycles,
-            "created_at": datetime.utcnow(),
-        })
-
-        self.run_timer.start(900)
-
-    def stop_repeatability(self):
-        self.run_timer.stop()
-        self.running = False
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-
-        _set(self.model_dot, self.model_txt, "off", "STOPPED")
-        _set(self.db_dot, self.db_txt, "off", "IDLE")
-
-        insert_repeatability_log({
-            "event": "repeatability_stopped",
-            "cycle_no": self.current_cycle,
-            "created_at": datetime.utcnow(),
-        })
-
-    def _tick_run(self):
-        if not self.running:
-            return
-
-        self.current_cycle += 1
-        capture_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_id = f"rep_{capture_id}_c{self.current_cycle:02d}"
-        out_dir = _ensure_dir(os.path.join(self.save_root_dir, "Repeatability", run_id))
-
-        paths = _latest_n_images(self.raw_dir, 4)
-
-        while len(paths) < 4:
-            paths.append(None)
-
-        # BEAD = TOP
-        paths.append(paths[3] if len(paths) >= 4 else None)
-
-        saved = []
-        for p, lab in zip(paths, self.labels):
-            if not p or not os.path.exists(p):
-                saved.append(None)
-                continue
-            ext = os.path.splitext(p)[1].lower()
-            dst = os.path.join(out_dir, f"{lab.replace(' ', '_').lower()}{ext}")
+    def _read_output(self):
+        s=bytes(self.process.readAllStandardOutput()).decode('utf-8',errors='replace')
+        if not s:return
+        self.log.moveCursor(QTextCursor.End); self.log.insertPlainText(s); self.log.ensureCursorVisible()
+        if self.run_dir:
             try:
-                shutil.copy2(p, dst)
-            except Exception:
-                with open(p, "rb") as rf, open(dst, "wb") as wf:
-                    wf.write(rf.read())
-            saved.append(dst)
+                with (self.run_dir/'apollo_console.log').open('a',encoding='utf-8') as f:f.write(s)
+            except OSError: pass
 
-        # update previews
-        for i, sp in enumerate(saved):
-            lbl = self.img_labels[i]
-            if sp and os.path.exists(sp):
-                pm = QPixmap(sp)
-                lbl.setPixmap(pm.scaled(lbl.width(), lbl.height(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            else:
-                lbl.setPixmap(QPixmap())
-                lbl.setText("🖼️")
+    def _process_error(self,error):
+        if error==QProcess.FailedToStart:
+            self.stage=None; self.status.setText('Unable to start Python worker: '+self.process.errorString()); self.progress.setRange(0,1); self.progress.setValue(0); self.progress.setFormat('Failed'); self._sync()
 
-        # progress bar ONLY
-        self.pbar.setValue(int((self.current_cycle / self.target_cycles) * 100))
-        self.progress_txt.setText(f"Progress: {self.current_cycle}/{self.target_cycles}")
+    def _finished(self,code,exit_status):
+        self._read_output(); stage=self.stage; self.stage=None
+        self.progress.setRange(0,1); self.progress.setValue(1 if code==0 and not self.cancelled else 0)
+        if self.cancelled:
+            self.status.setText('Stopped • incomplete output retained for diagnostics'); self.progress.setFormat('Stopped'); self._sync(); return
+        try:
+            if stage in ('crop','all') and (self.run_dir/'display.npy').is_file(): self.viewer.load_native(self.run_dir/'display.npy')
+            summary=self.run_dir/'pipeline_summary.json'
+            if stage=='crop' and code==0 and self.viewer.data is not None:
+                self.crop_ready=True; self.status.setText('Crop prepared • draw polygons, save each, then measure.'); self.draw.setChecked(True)
+            elif stage in ('measure','all') and summary.is_file():
+                self._show_summary(json.loads(summary.read_text(encoding='utf-8')))
+                if stage=='measure': self.crop_ready=False
+            else: self.status.setText(f'Worker failed (exit {code}). See Processing log and output folder.')
+        except Exception as exc: self.status.setText('Output loading failed: '+str(exc))
+        self.progress.setFormat('Finished' if code==0 else 'Review errors'); self._sync()
+        if stage=='crop' and code==0 and self.viewer.data is not None: self.draw.setChecked(True)
 
-        # DB log
-        insert_repeatability_log({
-            "event": "cycle_done",
-            "cycle_no": self.current_cycle,
-            "run_id": run_id,
-            "folder_path": out_dir,
-            "images": {
-                "sidewall1": saved[0],
-                "sidewall2": saved[1],
-                "inner": saved[2],
-                "top": saved[3],
-                "bead": saved[4],
-            },
-            "created_at": datetime.utcnow(),
-        })
+    def _save_polygon(self):
+        pts=self.viewer.points
+        if len(pts)<3 or len({tuple(p) for p in pts})<3 or max(p[0] for p in pts)-min(p[0] for p in pts)<2 or max(p[1] for p in pts)-min(p[1] for p in pts)<2:
+            QMessageBox.warning(self,'Polygon','Draw at least 3 distinct points covering a defect.');return
+        if abs(sum(a[0]*b[1]-a[1]*b[0] for a,b in zip(pts,pts[1:]+pts[:1])))<4:
+            QMessageBox.warning(self,'Polygon','Polygon area is too small or invalid.');return
+        try:
+            cfg=json.loads(self.config_path.read_text(encoding='utf-8')); name=Path(cfg['input_reflectance']).stem+'_ROI_CROPPED.png'; h,w=self.viewer.data.shape
+            folder=self.run_dir/'annotations'; folder.mkdir(exist_ok=True); defect_id=f'defect_{len(self.stats):03d}'; path=folder/f'{defect_id}_stats.json'
+            payload={'format':'laser_manual_polygon_v1','coordinate_space':'cropped_original_pixels','source':'manual','image_file':name,'image_shape':[h,w],'defect_id':defect_id,'polygon_xy':pts,'annotated_at_utc':datetime.now(timezone.utc).isoformat()}
+            with path.open('x',encoding='utf-8') as f:json.dump(payload,f,indent=2)
+            self.stats.append(path); self.viewer.saved.append([p[:] for p in pts]); self.viewer.clear_polygon(); self.status.setText(f'{len(self.stats)} polygon(s) saved.'); self._sync()
+        except Exception as exc: QMessageBox.warning(self,'Save polygon',str(exc))
 
-        if self.current_cycle >= self.target_cycles:
-            self.run_timer.stop()
-            self.running = False
-            self.btn_stop.setEnabled(False)
-            self.btn_start.setEnabled(True)
+    def _measure(self):
+        if self.viewer.points:
+            QMessageBox.warning(self,'Unsaved polygon','Save or clear the current polygon before measuring.');return
+        if self.stats:
+            try:
+                if json.dumps(self._config(),sort_keys=True)!=self.config_snapshot:
+                    raise ValueError('Settings changed after cropping. Prepare a new crop before measuring.')
+                old=self.run_dir/'pipeline_summary.json'
+                if old.exists(): old.unlink()
+                self.table.setRowCount(0); self.records=[]; self._launch('measure')
+            except Exception as exc: QMessageBox.warning(self,'Measurement settings',str(exc))
 
-            _set(self.model_dot, self.model_txt, "ok", "DONE")
-            _set(self.db_dot, self.db_txt, "ok", "SAVED")
-            self.pbar.setValue(100)
+    def _show_summary(self,summary):
+        good=summary.get('successful_defects',[]); bad=summary.get('failed_defects',[]); self.records=good+bad; self.table.setRowCount(len(self.records))
+        def fmt(v): return '—' if v is None else f'{v:.3f}' if isinstance(v,(int,float)) else str(v)
+        for i,r in enumerate(self.records):
+            approx=r.get('approximate_measurement',False); quality='APPROXIMATE' if approx else r.get('measurement_quality','Unreviewed')
+            if 'error' in r: values=[Path(r.get('stats_file','')).stem,'—','—','—','—','Not measured',r['error']]
+            else: values=[r.get('defect_id'),r.get('source'),fmt(r.get('width_xz_mm')),fmt(r.get('length_y_arc_mm')),fmt(r.get('depth_normal_mm')),quality,'Measured • unreviewed']
+            for j,v in enumerate(values):
+                item=QTableWidgetItem(str(v if v is not None else '—')); item.setToolTip(item.text()); self.table.setItem(i,j,item)
+        self.result_overview.setText(f'{len(self.records)} defects  |  {len(good)} measured  |  {len(bad)} failed')
+        self.status.setText(f"{summary.get('status','Unknown')} • {len(good)} measured, {len(bad)} failed • engineering results, not production validated")
+        self.tabs.setCurrentWidget(self.table)
+        if self.records:self.table.selectRow(0); self._update_preview()
 
-            insert_repeatability_log({
-                "event": "repeatability_completed",
-                "total_cycles": self.target_cycles,
-                "created_at": datetime.utcnow(),
-            })
+    def _select_result(self,*_):
+        if hasattr(self,'preview_kind'): self._update_preview()
 
-    def refresh_preview_only(self):
-        paths = _latest_n_images(self.raw_dir, 4)
+    def _update_preview(self,*_):
+        if not hasattr(self,'preview_label'):return
+        names=['defect_full_preview','defect_zoom_preview','subpixel_edge_overlay','depth_normal_residual_map','detection_overlay']
+        idx=self.preview_kind.currentIndex(); row=self.table.currentRow(); path=None
+        if self.run_dir and idx==4: path=self.run_dir/'ui_previews'/'detection_overlay.jpg'
+        elif 0<=row<len(self.records) and self.records[row].get('diagnostics_dir'):
+            path=self.run_dir/'ui_previews'/(Path(self.records[row]['diagnostics_dir']).name+'_'+names[idx]+'.jpg')
+        self.preview_pixmap=QPixmap(str(path)) if path and path.is_file() else QPixmap()
+        self._scale_preview()
 
-        # Ensure 4 base images exist
-        while len(paths) < 4:
-            paths.append(None)
+    def _scale_preview(self):
+        if self.preview_pixmap.isNull():
+            self.preview_label.setPixmap(QPixmap()); self.preview_label.setText('Select a measured defect in Results.' if not self.records else 'Preview unavailable for this result. Open outputs for original files.'); return
+        self.preview_label.setPixmap(self.preview_pixmap.scaled(self.preview_label.contentsRect().size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
 
-        # 👉 Add BEAD = same as TOP (index 3)
-        if len(paths) >= 4:
-            paths.append(paths[3])  # BEAD uses TOP image
-        else:
-            paths.append(None)
+    def _open_result(self,row,_col):
+        if row>=len(self.records):return
+        r=self.records[row]; p=r.get('diagnostics_dir')
+        if p: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        elif r.get('error'): QMessageBox.warning(self,'Measurement failed',r['error'])
 
-        for i, p in enumerate(paths):
-            lbl = self.img_labels[i]
-            if p and os.path.exists(p):
-                pm = QPixmap(p)
-                lbl.setPixmap(pm.scaled(lbl.width(), lbl.height(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            else:
-                lbl.setPixmap(QPixmap())
-                lbl.setText("🖼️")
+    def _open_outputs(self):
+        if self.run_dir: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.run_dir)))
+
+    def _cancel(self):
+        if not self.stage:return
+        self.cancelled=True; self.status.setText('Stopping worker…')
+        # Kill descendants too: AI measurement pipeline spawns a Python bridge.
+        pid=int(self.process.processId())
+        if pid:
+            try:
+                import psutil
+                parent=psutil.Process(pid); children=parent.children(recursive=True)
+                # Stop the launching parent first so no further bridge can start.
+                try: parent.kill()
+                except psutil.NoSuchProcess: pass
+                for child in reversed(children):
+                    try: child.kill()
+                    except psutil.NoSuchProcess: pass
+            except Exception as exc: self.log.appendPlainText(f'Process tree stop warning: {exc}')
+        self.process.kill()
+
+    def hideEvent(self,event):
+        # Avoid orphaned compute workers on logout or switching Apollo pages.
+        if getattr(self,'stage',None) and not self.window().isMinimized(): self._cancel()
+        super().hideEvent(event)
+
+    def shutdown(self):
+        if self.stage:self._cancel(); self.process.waitForFinished(2000)
+        self.viewer.clear_image()
+
+    def reset_page(self,refresh_preview=True):
+        # Keep completed results when navigating back to this page.
+        self._sync(); self._responsive()
+
+    def stop_repeatability(self): self._cancel()
 
     def close_page(self):
-        reply = QMessageBox.question(
-            self,
-            "Close",
-            "Close Repeatability and return to Dashboard?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
-        )
-        if reply != QMessageBox.Yes:
-            return
-
-        # FULL RESET so next open is fresh (also resets indicators)
-        self.reset_page(refresh_preview=True)
-
-        if callable(self.on_close):
-            self.on_close()
-
+        if self.on_close:self.on_close()

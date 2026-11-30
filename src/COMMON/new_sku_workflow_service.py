@@ -17,6 +17,7 @@ STEP_ORDER: Tuple[Tuple[str, str], ...] = (
     ("r_recipe", "R Recipe"),
     ("offset", "Offset"),
     ("cropping", "Cropping"),
+    ("px_mm_calibration", "PX/MM Calibration"),
     ("patch_creation", "Patch Creation"),
     ("augmentation", "Augmentation"),
     ("training", "Training"),
@@ -35,7 +36,8 @@ DEPENDENCY_MAP: Dict[str, Tuple[str, ...]] = {
     "r_recipe": ("image_processing",),
     "offset": ("capture", "image_processing"),
     "cropping": ("r_recipe", "offset", "capture"),
-    "patch_creation": ("cropping",),
+    "px_mm_calibration": ("cropping",),
+    "patch_creation": ("px_mm_calibration",),
     "augmentation": ("patch_creation",),
     "training": ("augmentation",),
     "feature_threshold": ("training",),
@@ -47,6 +49,7 @@ DEPENDENCY_MAP: Dict[str, Tuple[str, ...]] = {
         "r_recipe",
         "offset",
         "cropping",
+        "px_mm_calibration",
         "patch_creation",
         "augmentation",
         "training",
@@ -264,6 +267,32 @@ class NewSKUWorkflowService:
             "timestamp": self._latest_mtime(cropping_markers),
         }
 
+        pxmm_found: List[str] = []
+        pxmm_files: List[Path] = []
+        pxmm_assets = dict(recipe_doc.get("px_mm_calibration_assets") or {})
+        for role in ROLES:
+            role_asset = dict(pxmm_assets.get(role) or {})
+            asset_path_text = str(role_asset.get("calibration_json_path") or "").strip()
+            candidates: List[Path] = []
+            if asset_path_text:
+                candidates.append(Path(asset_path_text))
+            candidates.append(
+                media
+                / "px_mm_calibration"
+                / sku
+                / role
+                / f"{sku}_{role}_px_mm_calibration.json"
+            )
+            found = self._first_existing(candidates)
+            if found is not None and found.is_file():
+                pxmm_found.append(role)
+                pxmm_files.append(found)
+        outputs["px_mm_calibration"] = {
+            "complete": len(pxmm_found) == len(ROLES),
+            "items": pxmm_found,
+            "timestamp": self._latest_mtime(pxmm_files),
+        }
+
         patch_found: List[str] = []
         patch_markers: List[Path] = []
         for role in ROLES:
@@ -298,20 +327,44 @@ class NewSKUWorkflowService:
             "timestamp": self._latest_mtime(augmentation_markers),
         }
 
-        model_names = {
-            "sidewall1": f"{sku}_sidewall1_patchcore_model.pth",
-            "sidewall2": f"{sku}_sidewall2_patchcore_model.pth",
-            "tread": f"{sku}_tread_patchcore_model.pth",
-            "innerwall": f"{sku}_innerwall_patchcore_model.pth",
-            "bead": f"{sku}_bead_patchcore_model.pth",
-        }
+        # Training can now be completed by either Version 1 (existing PatchCore)
+        # or Version 2 (DINOv2 full-memory-bank).  Prefer the version-aware
+        # training_assets recorded by the Training page, then fall back to the
+        # standard on-disk locations so workflow restoration still works after
+        # an application restart.
+        training_assets = dict(recipe_doc.get("training_assets") or {})
         training_files: List[Path] = []
         training_found: List[str] = []
-        for role, filename in model_names.items():
-            path = media / "training" / sku / role / filename
-            if path.exists():
+        for role in ROLES:
+            role_asset = dict(training_assets.get(role) or {})
+            asset_path_text = str(role_asset.get("model_path") or "").strip()
+            asset_path = Path(asset_path_text) if asset_path_text else None
+
+            candidates: List[Path] = []
+            if asset_path is not None:
+                candidates.append(asset_path)
+
+            # Version 1 path remains unchanged for backward compatibility.
+            candidates.append(
+                media / "training" / sku / role / f"{sku}_{role}_patchcore_model.pth"
+            )
+
+            # Version 2 artifacts live below a dedicated version_2 folder.
+            v2_file_role = "inner" if role == "innerwall" else role
+            candidates.append(
+                media
+                / "training"
+                / sku
+                / role
+                / "version_2"
+                / f"{sku}_{v2_file_role}_dinov2_memory_bank.pt"
+            )
+
+            found = self._first_existing(candidates)
+            if found is not None and found.is_file():
                 training_found.append(role)
-                training_files.append(path)
+                training_files.append(found)
+
         outputs["training"] = {
             "complete": len(training_found) == len(ROLES),
             "items": training_found,
@@ -323,15 +376,23 @@ class NewSKUWorkflowService:
         threshold_assets = dict(recipe_doc.get("threshold_assets") or {})
         for role in ROLES:
             root = media / "feature_threshold" / sku / role
-            json_files = list(root.glob("*.json")) if root.exists() else []
             role_asset = dict(threshold_assets.get(role) or {})
             asset_path = Path(str(role_asset.get("threshold_json_path") or ""))
-            if json_files:
+
+            # Version 1 stays at <role>/threshold.json.
+            # Version 2 stores the AI-team K-fold output at
+            # <role>/version_2/threshold_kfold.json.
+            candidates = [
+                root / "threshold.json",
+                root / "version_2" / "threshold_kfold.json",
+            ]
+            if asset_path.is_file():
+                candidates.insert(0, asset_path)
+
+            found = next((p for p in candidates if p.is_file()), None)
+            if found is not None:
                 threshold_found.append(role)
-                threshold_files.extend(json_files)
-            elif asset_path.exists():
-                threshold_found.append(role)
-                threshold_files.append(asset_path)
+                threshold_files.append(found)
         outputs["feature_threshold"] = {
             "complete": len(threshold_found) == len(ROLES),
             "items": threshold_found,
@@ -583,9 +644,23 @@ class NewSKUWorkflowService:
             reason=(downstream.get("offset") or {}).get("reason", ""),
         )
 
+        pxmm_missing = (
+            missing_output("cropping", "Cropped outputs for all five inspection views")
+            + outdated_missing("px_mm_calibration")
+        )
+        report["px_mm_calibration"] = self._result(
+            ready=not pxmm_missing,
+            status="ready" if not pxmm_missing else "blocked",
+            title="PX/MM Calibration",
+            missing=pxmm_missing,
+            message="Complete Cropping for all five views before pixel-to-mm calibration.",
+            reason=(downstream.get("px_mm_calibration") or {}).get("reason", ""),
+        )
+
         patch_missing = (
             missing_output("r_recipe", "Both sidewall fast R recipes")
             + missing_output("offset", "Tread, Innerwall and Bead offset calibrations")
+            + missing_output("px_mm_calibration", "PX/MM calibration for all five inspection views")
             + outdated_missing("patch_creation")
         )
         report["patch_creation"] = self._result(
@@ -593,7 +668,7 @@ class NewSKUWorkflowService:
             status="ready" if not patch_missing else "blocked",
             title="Patch Creation",
             missing=patch_missing,
-            message="Complete R Recipe and Offset Calculation first.",
+            message="Complete R Recipe, Offset Calculation and PX/MM Calibration first.",
             reason=(downstream.get("patch_creation") or {}).get("reason", ""),
         )
 
