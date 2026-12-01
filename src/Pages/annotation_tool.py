@@ -3,6 +3,13 @@ from PyQt5 import QtWidgets, QtGui, QtCore, QtPrintSupport # type: ignore
 import threading
 from pathlib import Path
 
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    ScopedWheelGuard,
+    WheelSafeComboBox,
+)
+
 # ==================== RESOURCE + ICON LOADER (DYNAMIC) ====================
 
 def get_resource_path(relative_path: str) -> str:
@@ -927,7 +934,7 @@ class AnnotationTool(QtWidgets.QMainWindow):
         # Mode selection
         mode_layout = QtWidgets.QHBoxLayout()
         mode_layout.addWidget(QtWidgets.QLabel("Tool:"))
-        self.mode_combo = QtWidgets.QComboBox()
+        self.mode_combo = WheelSafeComboBox()
         self.mode_combo.addItems(["Rectangle", "Polygon", "Select"])
         self.mode_combo.currentTextChanged.connect(self.change_mode)
         mode_layout.addWidget(self.mode_combo)
@@ -1114,13 +1121,76 @@ class AnnotationTool(QtWidgets.QMainWindow):
         left_scroll = QtWidgets.QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        left_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        left_scroll.setHorizontalScrollBarPolicy(
+            QtCore.Qt.ScrollBarAsNeeded
+        )
         left_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         left_scroll.setWidget(left_panel)
-        left_scroll.setMaximumWidth(360)  # keep sidebar width similar
+        left_scroll.setMaximumWidth(360)
+        left_scroll.setMinimumWidth(0)
+
+        left_scroll.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored,
+            QtWidgets.QSizePolicy.Expanding
+        )
+
+        right_panel.setMinimumWidth(0)
+
+        right_panel.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored,
+            QtWidgets.QSizePolicy.Expanding
+        )
+
+        self.canvas.setMinimumSize(0, 160)
+
+        self.canvas.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored,
+            QtWidgets.QSizePolicy.Expanding
+        )
+
+        self.thumbnail_list.setMinimumHeight(80)
+        self.thumbnail_list.setMaximumHeight(180)
 
         main_layout.addWidget(left_scroll, 1)
         main_layout.addWidget(right_panel, 3)
+
+        self._phase2e_layout = main_layout
+        self._phase2e_left_scroll = left_scroll
+
+        def responsive_annotation(width):
+
+            compact = width < 720
+
+            if compact:
+
+                left_panel.setMaximumWidth(16777215)
+                left_scroll.setMaximumWidth(16777215)
+
+                left_scroll.setMinimumHeight(140)
+                left_scroll.setMaximumHeight(240)
+
+                main_layout.setStretch(0, 0)
+                main_layout.setStretch(1, 1)
+
+            else:
+
+                left_scroll.setMinimumHeight(0)
+                left_scroll.setMaximumHeight(16777215)
+
+                left_panel.setMaximumWidth(340)
+                left_scroll.setMaximumWidth(360)
+
+                main_layout.setStretch(0, 1)
+                main_layout.setStretch(1, 3)
+
+            set_stacked(main_layout, compact)
+
+        bind_width(
+            central_widget,
+            responsive_annotation
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
         self.apply_dynamic_media_icons()
         
         # Apply light theme
@@ -1488,7 +1558,12 @@ class AnnotationTool(QtWidgets.QMainWindow):
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle("Help - Annotation Tool User Guide")
         dialog.setModal(True)
-        dialog.resize(600, 500)
+        available = dialog.screen().availableGeometry()
+
+        dialog.resize(
+            min(600, max(260, available.width() - 40)),
+            min(500, max(240, available.height() - 80))
+        )
         
         # Create layout
         layout = QtWidgets.QVBoxLayout(dialog)
@@ -2077,7 +2152,14 @@ class AnnotationTool(QtWidgets.QMainWindow):
         
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle("Final Verification - Review All Annotations")
-        dialog.setMinimumSize(700, 500)
+        available = dialog.screen().availableGeometry()
+
+        dialog.setMinimumSize(300, 260)
+
+        dialog.resize(
+            min(850, max(300, available.width() - 40)),
+            min(650, max(260, available.height() - 80))
+        )
         try:
             dialog.setWindowIcon(icon_manager.load_icon("logo.png", fallback_color="#3498db", size=64))
         except Exception:
@@ -2170,6 +2252,18 @@ class AnnotationTool(QtWidgets.QMainWindow):
         button_layout.addWidget(btn_save_all)
         
         layout.addLayout(button_layout)
+
+        title.setWordWrap(True)
+        summary.setWordWrap(True)
+
+        set_stacked(button_layout, True)
+
+        bind_width(
+            dialog,
+            lambda width: set_stacked(
+                button_layout, width < 850
+            )
+        )
         
         dialog.exec_()
 

@@ -40,6 +40,22 @@ from src.COMMON.repositories.json_utils import json_safe
 from src.COMMON.security import Permission, SessionContext
 from src.COMMON.structured_logging import get_logger
 from src.UI.barcode_recall_workers import BarcodeRecallImageWorker, BarcodeRecallSearchWorker
+from src.UI.phase2d_ui import (
+    field,
+    summary_columns,
+    filter_columns,
+    configure_combo,
+    configure_table,
+    configure_tabs,
+    configure_summary_label,
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    FitPixmapLabel,
+    scroll_container,
+)
+
 from src.UI.gui_helpers import ThreadManager
 
 logger = get_logger(__name__, component="BARCODE_RECALL_UI")
@@ -102,8 +118,13 @@ class PixmapDialog(QDialog):
     def __init__(self, pixmap: QPixmap, title: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(1200, 820)
-        self.setMinimumSize(850, 600)
+        available = self.screen().availableGeometry()
+
+        self.setMinimumSize(320, 240)
+        self.resize(
+            min(1200, max(320, available.width() - 40)),
+            min(820, max(240, available.height() - 80))
+        )
         self._source = QPixmap(pixmap)
         self._scale = 1.0
         self.setStyleSheet("QDialog{background:#F4F7FB;} QPushButton{min-height:34px;padding:0 12px;}")
@@ -125,6 +146,13 @@ class PixmapDialog(QDialog):
         close_button.clicked.connect(self.accept)
         tools.addWidget(close_button)
         root.addLayout(tools)
+
+        bind_width(
+            self,
+            lambda width: set_stacked(
+                tools, width < 570
+            )
+        )
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(False)
@@ -181,7 +209,14 @@ class RecallImageLabel(QLabel):
         self.placeholder = placeholder
         self.full_pixmap = QPixmap()
         self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(320, 260)
+        self.setMinimumSize(0, 180)
+
+        from PyQt5.QtWidgets import QSizePolicy
+
+        self.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
         self.setStyleSheet(
             "background:#FFFFFF;color:#667085;border:1px solid #DCE3EC;"
             "border-radius:9px;font:600 11px 'Segoe UI';"
@@ -252,7 +287,12 @@ class BarcodeRecallPage(QWidget):
         self._build_ui()
 
     def _build_ui(self):
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        content = QWidget()
+        root = QVBoxLayout(content)
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
@@ -264,6 +304,8 @@ class BarcodeRecallPage(QWidget):
             "Trace one tyre across camera input, AI output, defects, laser artifacts and cycle timing"
         )
         subtitle.setObjectName("pageSubtitle")
+        subtitle.setWordWrap(True)
+        title.setWordWrap(True)
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header.addLayout(title_box)
@@ -285,43 +327,62 @@ class BarcodeRecallPage(QWidget):
         search_layout.setHorizontalSpacing(9)
         search_layout.setVerticalSpacing(8)
 
-        search_layout.addWidget(QLabel("Barcode Number"), 0, 0)
+        search_layout.addWidget(QLabel("Barcode Number"), 0, 0, 1, 2)
         self.barcode_edit = QLineEdit()
         self.barcode_edit.setObjectName("barcodeInput")
         self.barcode_edit.setPlaceholderText("Scan or enter the complete barcode, then press Enter")
         self.barcode_edit.returnPressed.connect(self.search_barcode)
-        search_layout.addWidget(self.barcode_edit, 1, 0, 1, 5)
+        search_layout.addWidget(self.barcode_edit, 1, 0, 1, 2)
 
         self.search_button = QPushButton("Recall Data")
         self.search_button.setObjectName("primaryButton")
         self.search_button.clicked.connect(self.search_barcode)
-        search_layout.addWidget(self.search_button, 1, 5)
         clear_button = QPushButton("Clear")
         clear_button.setObjectName("secondaryButton")
         clear_button.clicked.connect(self.clear_page)
-        search_layout.addWidget(clear_button, 1, 6)
 
-        search_layout.addWidget(QLabel("SKU (optional)"), 2, 0)
         self.sku_edit = QLineEdit()
         self.sku_edit.setPlaceholderText("Example: SKU_005")
-        search_layout.addWidget(self.sku_edit, 2, 1)
         self.use_dates = QCheckBox("Limit date range")
-        search_layout.addWidget(self.use_dates, 2, 2)
         self.start_date = QDateEdit()
         self.start_date.setCalendarPopup(True)
         self.start_date.setDisplayFormat("dd-MM-yyyy")
         self.start_date.setDate(QDate.currentDate().addDays(-30))
-        search_layout.addWidget(self.start_date, 2, 3)
-        search_layout.addWidget(QLabel("to"), 2, 4)
         self.end_date = QDateEdit()
         self.end_date.setCalendarPopup(True)
         self.end_date.setDisplayFormat("dd-MM-yyyy")
         self.end_date.setDate(QDate.currentDate())
-        search_layout.addWidget(self.end_date, 2, 5)
+        search_actions = QHBoxLayout()
+        search_actions.addWidget(self.search_button)
+        search_actions.addWidget(clear_button)
+
+        search_layout.addLayout(
+            search_actions, 2, 0, 1, 2
+        )
+
+        recall_filter_grid = QGridLayout()
+        recall_filters = [
+            field("SKU (optional)", self.sku_edit),
+            self.use_dates,
+            field("From date", self.start_date),
+            field("To date", self.end_date),
+        ]
+
+        reflow_grid(
+            recall_filter_grid,
+            recall_filters,
+            2
+        )
+
+        search_layout.addLayout(
+            recall_filter_grid, 3, 0, 1, 2
+        )
+
         root.addWidget(search_panel)
 
         self.summary_labels: Dict[str, QLabel] = {}
-        summary_row = QHBoxLayout()
+        summary_row = QGridLayout()
+        summary_cards = []
         for key, caption in (
             ("barcode", "Barcode"),
             ("sku", "SKU"),
@@ -339,10 +400,15 @@ class BarcodeRecallPage(QWidget):
             value = QLabel("-")
             value.setObjectName("cardValue")
             value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            configure_summary_label(caption_label)
+            configure_summary_label(value)
+
             layout.addWidget(caption_label)
             layout.addWidget(value)
             self.summary_labels[key] = value
-            summary_row.addWidget(card, 1)
+            summary_cards.append(card)
+
+        reflow_grid(summary_row, summary_cards, 2)
         root.addLayout(summary_row)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -383,7 +449,8 @@ class BarcodeRecallPage(QWidget):
         detail_header = QHBoxLayout()
         self.detail_title = QLabel("Select a cycle")
         self.detail_title.setStyleSheet("font:700 14px 'Segoe UI';color:#172033;")
-        detail_header.addWidget(self.detail_title)
+        self.detail_title.setWordWrap(True)
+        detail_header.addWidget(self.detail_title, 1)
         detail_header.addStretch()
         self.export_json_button = QPushButton("Export JSON")
         self.export_csv_button = QPushButton("Export CSV")
@@ -397,6 +464,8 @@ class BarcodeRecallPage(QWidget):
         detail_layout.addLayout(detail_header)
 
         self.tabs = QTabWidget()
+        configure_tabs(self.tabs)
+        self.tabs.setMinimumHeight(260)
         self.overview = QTextBrowser()
         self.tabs.addTab(self.overview, "Overview")
 
@@ -425,8 +494,25 @@ class BarcodeRecallPage(QWidget):
         images_layout.addLayout(image_pair)
         self.image_status = QLabel("Images load only when requested.")
         self.image_status.setObjectName("pageSubtitle")
+        self.image_status.setWordWrap(True)
         images_layout.addWidget(self.image_status)
-        self.tabs.addTab(images_tab, "Input / Output Images")
+        images_scroll = scroll_container(
+            images_tab, "RecallImagesScroll"
+        )
+
+        self.tabs.addTab(
+            images_scroll,
+            "Input / Output Images"
+        )
+
+        def responsive_images(width):
+            set_stacked(image_tools, width < 560)
+            set_stacked(image_pair, width < 640)
+
+        bind_width(
+            images_scroll.viewport(),
+            responsive_images
+        )
 
         self.zone_table = QTableWidget(0, 8)
         self.zone_table.setHorizontalHeaderLabels([
@@ -441,6 +527,7 @@ class BarcodeRecallPage(QWidget):
         paths_tab = QWidget()
         paths_layout = QVBoxLayout(paths_tab)
         self.path_rows: Dict[str, Dict[str, Any]] = {}
+        path_layouts = []
         for key, label in (
             ("cycle_capture_dir", "Camera Input"),
             ("cycle_output_dir", "AI Output"),
@@ -468,9 +555,25 @@ class BarcodeRecallPage(QWidget):
             row.addWidget(open_button)
             row.addWidget(copy_button)
             paths_layout.addWidget(row_frame)
+            path_layouts.append(row)
             self.path_rows[key] = {"edit": path_edit, "open": open_button, "copy": copy_button}
         paths_layout.addStretch()
-        self.tabs.addTab(paths_tab, "Data Locations")
+        paths_scroll = scroll_container(
+            paths_tab, "RecallPathsScroll"
+        )
+
+        self.tabs.addTab(
+            paths_scroll, "Data Locations"
+        )
+
+        def responsive_paths(width):
+            for layout in path_layouts:
+                set_stacked(layout, width < 650)
+
+        bind_width(
+            paths_scroll.viewport(),
+            responsive_paths
+        )
 
         artifacts_tab = QWidget()
         artifacts_layout = QVBoxLayout(artifacts_tab)
@@ -512,7 +615,23 @@ class BarcodeRecallPage(QWidget):
         self.artifact_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.artifact_table.itemDoubleClicked.connect(lambda _item: self.open_selected_artifact())
         artifacts_layout.addWidget(self.artifact_table)
-        self.tabs.addTab(artifacts_tab, "Laser & Timing Files")
+        self.timing_table.setMinimumHeight(110)
+        self.artifact_table.setMinimumHeight(180)
+
+        artifacts_scroll = scroll_container(
+            artifacts_tab, "RecallArtifactsScroll"
+        )
+
+        self.tabs.addTab(
+            artifacts_scroll, "Laser & Timing Files"
+        )
+
+        bind_width(
+            artifacts_scroll.viewport(),
+            lambda width: set_stacked(
+                artifact_tools, width < 500
+            )
+        )
 
         self.raw_json = QTextEdit()
         self.raw_json.setReadOnly(True)
@@ -522,7 +641,105 @@ class BarcodeRecallPage(QWidget):
         detail_layout.addWidget(self.tabs)
         splitter.addWidget(detail_panel)
         splitter.setSizes([680, 1050])
+        configure_combo(self.zone_combo)
+        configure_combo(self.artifact_type)
+
+        configure_table(
+            self.cycle_table,
+            [130, 140, 165, 95, 75, 100, 120, 110]
+        )
+
+        configure_table(
+            self.zone_table,
+            [110, 110, 100, 80,
+             95, 105, 110, 110]
+        )
+
+        configure_table(
+            self.timing_table,
+            [110, 110, 220, 100]
+        )
+
+        configure_table(
+            self.artifact_table,
+            [90, 220, 100, 165, 280]
+        )
+
+        self.cycle_table.setMinimumHeight(180)
+
+        self.source_badge.setWordWrap(True)
+        self.record_label.setWordWrap(True)
+
+        splitter.setChildrenCollapsible(False)
+
         root.addWidget(splitter, 1)
+
+        self._phase2d_scroll = scroll_container(
+            content, "RecallPageScroll"
+        )
+
+        outer.addWidget(self._phase2d_scroll, 1)
+
+        self._phase2d_summary_grid = summary_row
+        self._phase2d_summary_cards = summary_cards
+        self._phase2d_splitter = splitter
+        self._phase2d_image_pair = image_pair
+
+        def responsive_recall(width):
+
+            reflow_grid(
+                summary_row,
+                summary_cards,
+                summary_columns(width)
+            )
+
+            reflow_grid(
+                recall_filter_grid,
+                recall_filters,
+                filter_columns(width)
+            )
+
+            set_stacked(header, width < 650)
+            set_stacked(search_actions, width < 400)
+            set_stacked(list_title, width < 600)
+
+            orientation = (
+                Qt.Horizontal
+                if width >= 1450
+                else Qt.Vertical
+            )
+
+            changed = (
+                splitter.orientation() != orientation
+            )
+
+            splitter.setOrientation(orientation)
+
+            splitter.setMinimumHeight(
+                520 if orientation == Qt.Horizontal
+                else 680
+            )
+
+            if changed:
+                splitter.setSizes(
+                    [550, 900]
+                    if orientation == Qt.Horizontal
+                    else [250, 430]
+                )
+
+        bind_width(
+            self._phase2d_scroll.viewport(),
+            responsive_recall
+        )
+
+        bind_width(
+            detail_panel,
+            lambda width: set_stacked(
+                detail_header, width < 650
+            )
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
         self.barcode_edit.setFocus()
 
     @staticmethod

@@ -46,13 +46,23 @@ from PyQt5.QtWidgets import (
 )
 
 
+from src.UI.phase2a_ui import (
+    WheelSafeComboBox,
+    WheelSafeSpinBox,
+    WheelSafeDoubleSpinBox,
+    bind_width,
+    set_stacked,
+    reflow_grid,
+)
+
+
 PURPLE = "#6d2fa0"
 PURPLE_DARK = "#5b168b"
 PURPLE_LIGHT = "#f1e9f8"
 PAGE_BG = "#f7f7f9"
 
 
-class ModernComboBox(QComboBox):
+class ModernComboBox(WheelSafeComboBox):
     """QComboBox with a consistently visible arrow across parent application themes."""
 
     def paintEvent(self, event) -> None:
@@ -299,7 +309,12 @@ class LaserCaptureTab(QWidget):
         scroll.setObjectName("LaserScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setMinimumSize(0, 0)
+        scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
 
         content = QWidget()
         content.setObjectName("LaserPage")
@@ -377,7 +392,10 @@ class LaserCaptureTab(QWidget):
         path_grid.addWidget(QLabel("Save to"), 1, 0)
         path_grid.addWidget(self.save_dir_edit, 1, 1)
         path_grid.addWidget(browse_save_btn, 1, 2)
-        path_grid.addWidget(open_output_btn, 1, 3)
+        path_grid.addWidget(
+            open_output_btn, 2, 1, 1, 2,
+            Qt.AlignRight
+        )
         main.addWidget(path_box)
 
         # ---------------- Capture / PLC / PLY configuration ----------------
@@ -395,7 +413,12 @@ class LaserCaptureTab(QWidget):
         operation_form.setHorizontalSpacing(8)
         operation_form.setVerticalSpacing(6)
         operation_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        operation_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        operation_form.setFieldGrowthPolicy(
+            QFormLayout.AllNonFixedFieldsGrow
+        )
+        operation_form.setRowWrapPolicy(
+            QFormLayout.WrapLongRows
+        )
 
         self.run_mode_combo = ModernComboBox()
         self.run_mode_combo.addItems(["FREE", "PLC_SOFTWARE"])
@@ -439,6 +462,7 @@ class LaserCaptureTab(QWidget):
         operation_form.addRow("Sapera buffers", self.num_buffers_spin)
         operation_form.addRow("Timeout (ms)", self.wait_timeout_spin)
         operation_form.addRow("Retain files", keep_row)
+        set_stacked(keep_row, True)
 
         plc_box = QGroupBox("PLC Trigger")
         plc_box.setObjectName("SectionCard")
@@ -447,7 +471,12 @@ class LaserCaptureTab(QWidget):
         plc_form.setHorizontalSpacing(8)
         plc_form.setVerticalSpacing(6)
         plc_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        plc_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        plc_form.setFieldGrowthPolicy(
+            QFormLayout.AllNonFixedFieldsGrow
+        )
+        plc_form.setRowWrapPolicy(
+            QFormLayout.WrapLongRows
+        )
 
         self.plc_ip_edit = QLineEdit("192.168.10.1")
         self.plc_rack_spin = self.make_spin(0, 10, 0)
@@ -506,7 +535,12 @@ class LaserCaptureTab(QWidget):
         output_form.setHorizontalSpacing(8)
         output_form.setVerticalSpacing(6)
         output_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        output_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        output_form.setFieldGrowthPolicy(
+            QFormLayout.AllNonFixedFieldsGrow
+        )
+        output_form.setRowWrapPolicy(
+            QFormLayout.WrapLongRows
+        )
 
         self.full_ply_chk = ModernCheckBox("Full-resolution PLY")
         self.full_ply_chk.setChecked(True)
@@ -529,6 +563,7 @@ class LaserCaptureTab(QWidget):
         ply_option_row.addStretch(1)
 
         output_form.addRow("PLY options", ply_option_row)
+        set_stacked(ply_option_row, True)
         output_form.addRow("PLY format", self.ply_format_combo)
         output_form.addRow("Debug step", self.debug_ply_step_spin)
         output_form.addRow("Invalid C", self.invalid_c_spin)
@@ -638,12 +673,25 @@ class LaserCaptureTab(QWidget):
         self.status_label.setObjectName("StatusReady")
         self.status_label.setWordWrap(True)
 
-        control_grid.addWidget(self.start_btn, 0, 0)
-        control_grid.addWidget(self.stop_btn, 0, 1)
-        control_grid.addWidget(self.open_btn, 0, 2)
-        control_grid.addWidget(self.view_ply_btn, 0, 3)
-        control_grid.addWidget(self.status_label, 0, 4)
-        control_grid.setColumnStretch(4, 1)
+        control_buttons = [
+            self.start_btn,
+            self.stop_btn,
+            self.open_btn,
+            self.view_ply_btn,
+        ]
+
+        button_grid = QGridLayout()
+        button_grid.setSpacing(7)
+
+        reflow_grid(
+            button_grid,
+            control_buttons,
+            4
+        )
+
+        control_grid.addLayout(button_grid, 0, 0)
+        control_grid.addWidget(self.status_label, 1, 0)
+        control_grid.setColumnStretch(0, 1)
         main.addWidget(control_box)
 
         # ---------------- Terminal ----------------
@@ -658,11 +706,52 @@ class LaserCaptureTab(QWidget):
         self.terminal = QTextEdit()
         self.terminal.setObjectName("LaserTerminal")
         self.terminal.setReadOnly(True)
-        self.terminal.setMinimumHeight(180)
+        self.terminal.setMinimumHeight(120)
         main.addWidget(self.terminal, 1)
 
         self.setStyleSheet(self._style())
         self._on_run_mode_changed(self.run_mode_combo.currentText())
+
+        config_cards = [
+            operation_box,
+            plc_box,
+            output_box,
+        ]
+
+        self._responsive_config_grid = config_grid
+        self._responsive_config_cards = config_cards
+        self._responsive_scroll = scroll
+        self._responsive_button_grid = button_grid
+
+        def responsive_capture_laser(width):
+            columns = (
+                3 if width >= 1250 else
+                2 if width >= 850 else 1
+            )
+
+            reflow_grid(
+                config_grid,
+                config_cards,
+                columns
+            )
+
+            button_columns = (
+                4 if width >= 780 else
+                2 if width >= 400 else 1
+            )
+
+            reflow_grid(
+                button_grid,
+                control_buttons,
+                button_columns
+            )
+
+            set_stacked(header, width < 600)
+
+        bind_width(
+            scroll.viewport(),
+            responsive_capture_laser
+        )
 
     def _style(self) -> str:
         return f"""
@@ -901,7 +990,7 @@ class LaserCaptureTab(QWidget):
     # ------------------------------------------------------------------
     @staticmethod
     def make_spin(min_value: int, max_value: int, default: int) -> QSpinBox:
-        spin = QSpinBox()
+        spin = WheelSafeSpinBox()
         spin.setRange(min_value, max_value)
         spin.setValue(default)
         return spin
@@ -914,7 +1003,7 @@ class LaserCaptureTab(QWidget):
         decimals: int,
         step: float,
     ) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
+        spin = WheelSafeDoubleSpinBox()
         spin.setRange(min_value, max_value)
         spin.setDecimals(decimals)
         spin.setSingleStep(step)

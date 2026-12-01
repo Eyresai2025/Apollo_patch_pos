@@ -32,6 +32,29 @@ from PyQt5.QtWidgets import (  # type: ignore
     QWidget,
 )
 
+from PyQt5.QtWidgets import QGridLayout
+
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    WheelSafeComboBox,
+    ScopedWheelGuard,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2d_ui import (
+    configure_table,
+    configure_combo,
+)
+
+from src.UI.phase2g_ui import (
+    fit_dialog,
+    dialog_layout,
+    configure_form,
+)
+
 from src.COMMON.security import Permission, Role, SecurityService, SessionContext
 from src.COMMON.structured_logging import get_logger
 
@@ -199,18 +222,20 @@ class CreateUserDialog(QDialog):
         self.setObjectName("userManagementPage")
         self.service = service
         self.setWindowTitle("Create Apollo User")
-        self.setMinimumWidth(500)
+        fit_dialog(self, 560, 610)
         self.setStyleSheet(PAGE_STYLE)
 
-        layout = QVBoxLayout(self)
+        layout = dialog_layout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(14)
 
         title = QLabel("Create New User")
         title.setObjectName("selectedTitle")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         form = QFormLayout()
+        configure_form(form)
         form.setSpacing(12)
         self.full_name = QLineEdit()
         self.full_name.setPlaceholderText("Employee full name")
@@ -218,7 +243,8 @@ class CreateUserDialog(QDialog):
         self.username.setPlaceholderText("Unique login username")
         self.email = QLineEdit()
         self.email.setPlaceholderText("name@company.com")
-        self.role = QComboBox()
+        self.role = WheelSafeComboBox()
+        configure_combo(self.role)
         for role in Role:
             self.role.addItem(_role_display(role.value), role.value)
         self.password = QLineEdit()
@@ -288,14 +314,15 @@ class ResetPasswordDialog(QDialog):
         super().__init__(parent)
         self.service = service
         self.setWindowTitle(f"Reset Password • {username}")
-        self.setMinimumWidth(460)
+        fit_dialog(self, 500, 340)
         self.setStyleSheet(PAGE_STYLE)
 
-        layout = QVBoxLayout(self)
+        layout = dialog_layout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(14)
 
         form = QFormLayout()
+        configure_form(form)
         form.setSpacing(12)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.Password)
@@ -353,7 +380,12 @@ class UserManagementPage(QWidget):
     # UI construction
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        content = QWidget()
+        root = QVBoxLayout(content)
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
 
@@ -361,12 +393,14 @@ class UserManagementPage(QWidget):
         heading_box = QVBoxLayout()
         title = QLabel("User & Role Management")
         title.setObjectName("title")
+        title.setWordWrap(True)
         heading_box.addWidget(title)
         subtitle = QLabel(
             f"Signed in as {self.session.user.full_name} • Administrator. "
             "Create accounts, assign roles and control access."
         )
         subtitle.setObjectName("subtitle")
+        subtitle.setWordWrap(True)
         heading_box.addWidget(subtitle)
         top.addLayout(heading_box)
         top.addStretch()
@@ -382,7 +416,8 @@ class UserManagementPage(QWidget):
         root.addLayout(top)
 
         # Summary cards
-        summary_row = QHBoxLayout()
+        summary_row = QGridLayout()
+        summary_cards = []
         summary_row.setSpacing(10)
         self.summary_labels: Dict[str, QLabel] = {}
         for key, caption in (
@@ -394,7 +429,7 @@ class UserManagementPage(QWidget):
         ):
             card = QFrame()
             card.setObjectName("summaryCard")
-            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
             card.setMinimumHeight(72)
             layout = QVBoxLayout(card)
             layout.setContentsMargins(12, 9, 12, 9)
@@ -402,10 +437,14 @@ class UserManagementPage(QWidget):
             label.setObjectName("summaryTitle")
             value = QLabel("0")
             value.setObjectName("summaryValue")
+            label.setWordWrap(True)
+            value.setWordWrap(True)
+
             layout.addWidget(label)
             layout.addWidget(value)
             self.summary_labels[key] = value
-            summary_row.addWidget(card)
+            summary_cards.append(card)
+        reflow_grid(summary_row, summary_cards, 1)
         root.addLayout(summary_row)
 
         card = QFrame()
@@ -422,14 +461,16 @@ class UserManagementPage(QWidget):
         self.search_edit.textChanged.connect(self.apply_filters)
         filter_row.addWidget(self.search_edit, 1)
 
-        self.role_filter = QComboBox()
+        self.role_filter = WheelSafeComboBox()
+        configure_combo(self.role_filter)
         self.role_filter.addItem("All roles", "ALL")
         for role in Role:
             self.role_filter.addItem(_role_display(role.value), role.value)
         self.role_filter.currentIndexChanged.connect(self.apply_filters)
         filter_row.addWidget(self.role_filter)
 
-        self.status_filter = QComboBox()
+        self.status_filter = WheelSafeComboBox()
+        configure_combo(self.status_filter)
         for caption, value in (
             ("All statuses", "ALL"),
             ("Active", "ACTIVE"),
@@ -443,6 +484,7 @@ class UserManagementPage(QWidget):
 
         self.result_count_label = QLabel("Showing 0 of 0 users")
         self.result_count_label.setObjectName("subtitle")
+        self.result_count_label.setWordWrap(True)
         filter_row.addWidget(self.result_count_label)
         card_layout.addLayout(filter_row)
 
@@ -468,9 +510,22 @@ class UserManagementPage(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        configure_table(
+            self.table,
+            [
+                65,
+                130,
+                180,
+                230,
+                160,
+                170,
+                175,
+                175,
+                175,
+            ]
+        )
+
+        self.table.setMinimumHeight(220)
         self.table.itemSelectionChanged.connect(self._update_selected_user_panel)
         card_layout.addWidget(self.table, 1)
 
@@ -485,6 +540,9 @@ class UserManagementPage(QWidget):
         self.selected_title.setObjectName("selectedTitle")
         self.selected_details = QLabel("Select a user row to enable account actions.")
         self.selected_details.setObjectName("selectedText")
+        self.selected_title.setWordWrap(True)
+        self.selected_details.setWordWrap(True)
+
         selected_text_box.addWidget(self.selected_title)
         selected_text_box.addWidget(self.selected_details)
         selected_layout.addLayout(selected_text_box, 1)
@@ -504,6 +562,44 @@ class UserManagementPage(QWidget):
 
         card_layout.addWidget(selected_card)
         root.addWidget(card, 1)
+
+        self._phase2g_user_scroll = scroll_container(
+            content,
+            "UserManagementScroll"
+        )
+
+        outer.addWidget(
+            self._phase2g_user_scroll,
+            1
+        )
+
+        self._phase2g_summary_grid = summary_row
+        self._phase2g_summary_cards = summary_cards
+
+        def responsive_users(width):
+
+            columns = (
+                5 if width >= 1150 else
+                3 if width >= 750 else
+                2 if width >= 460 else 1
+            )
+
+            reflow_grid(
+                summary_row,
+                summary_cards,
+                columns
+            )
+
+            set_stacked(top, width < 720)
+            set_stacked(filter_row, width < 800)
+            set_stacked(selected_layout, width < 900)
+
+        bind_width(
+            self._phase2g_user_scroll.viewport(),
+            responsive_users
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
 
         self._update_selected_user_panel()
 
@@ -589,6 +685,7 @@ class UserManagementPage(QWidget):
 
     def _make_item(self, text: object, *, user_id: int, center: bool = False) -> QTableWidgetItem:
         item = QTableWidgetItem(str(text))
+        item.setToolTip(str(text))
         item.setData(Qt.UserRole, int(user_id))
         if center:
             item.setTextAlignment(Qt.AlignCenter)
@@ -759,15 +856,16 @@ class UserManagementPage(QWidget):
 
         dialog = QDialog(self)
         dialog.setWindowTitle(f"Change Role • {user['username']}")
-        dialog.setMinimumWidth(430)
+        fit_dialog(dialog, 460, 300)
         dialog.setStyleSheet(PAGE_STYLE)
-        layout = QVBoxLayout(dialog)
+        layout = dialog_layout(dialog)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
         layout.addWidget(QLabel(f"Current role: {_role_display(current_role)}"))
         layout.addWidget(QLabel("Select the new role:"))
 
-        combo = QComboBox()
+        combo = WheelSafeComboBox()
+        configure_combo(combo)
         for role in Role:
             combo.addItem(_role_display(role.value), role.value)
             if role.value == current_role:

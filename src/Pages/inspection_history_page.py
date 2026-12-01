@@ -41,6 +41,22 @@ from src.COMMON.inspection_history_service import (
 )
 from src.COMMON.security import Permission, Role, SessionContext
 from src.COMMON.structured_logging import get_logger
+from src.UI.phase2d_ui import (
+    field,
+    summary_columns,
+    filter_columns,
+    configure_combo,
+    configure_table,
+    configure_tabs,
+    configure_summary_label,
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    FitPixmapLabel,
+    scroll_container,
+)
+
 from src.UI.gui_helpers import ThreadManager
 from src.UI.inspection_history_workers import (
     InspectionHistoryDetailsWorker,
@@ -143,7 +159,12 @@ class InspectionHistoryPage(QWidget):
         self.refresh_history(reset_page=True)
 
     def _build_ui(self):
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        content = QWidget()
+        root = QVBoxLayout(content)
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
@@ -158,6 +179,8 @@ class InspectionHistoryPage(QWidget):
             subtitle_text += " · Maintenance view hides inspection images"
         subtitle = QLabel(subtitle_text)
         subtitle.setObjectName("pageSubtitle")
+        subtitle.setWordWrap(True)
+        title.setWordWrap(True)
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header.addLayout(title_box)
@@ -176,7 +199,8 @@ class InspectionHistoryPage(QWidget):
         root.addLayout(header)
 
         self.summary_labels: Dict[str, QLabel] = {}
-        summary_layout = QHBoxLayout()
+        summary_layout = QGridLayout()
+        summary_cards = []
         summary_specs = [
             ("total", "Total Inspections"),
             ("accepted", "Accepted"),
@@ -194,10 +218,15 @@ class InspectionHistoryPage(QWidget):
             title_label.setObjectName("cardTitle")
             value_label = QLabel("0")
             value_label.setObjectName("cardValue")
+            configure_summary_label(title_label)
+            configure_summary_label(value_label)
+
             layout.addWidget(title_label)
             layout.addWidget(value_label)
             self.summary_labels[key] = value_label
-            summary_layout.addWidget(card, 1)
+            summary_cards.append(card)
+
+        reflow_grid(summary_layout, summary_cards, 2)
         root.addLayout(summary_layout)
 
         filter_panel = QFrame()
@@ -243,24 +272,6 @@ class InspectionHistoryPage(QWidget):
         self.defect_edit = QLineEdit()
         self.defect_edit.setPlaceholderText("Defect type/name")
 
-        filter_grid.addWidget(self.use_date_range, 0, 0)
-        filter_grid.addWidget(self.start_date, 0, 1)
-        filter_grid.addWidget(QLabel("to"), 0, 2)
-        filter_grid.addWidget(self.end_date, 0, 3)
-        filter_grid.addWidget(QLabel("Search"), 0, 4)
-        filter_grid.addWidget(self.search_edit, 0, 5, 1, 3)
-
-        filter_grid.addWidget(QLabel("SKU"), 1, 0)
-        filter_grid.addWidget(self.sku_combo, 1, 1)
-        filter_grid.addWidget(QLabel("Operator"), 1, 2)
-        filter_grid.addWidget(self.operator_combo, 1, 3)
-        filter_grid.addWidget(QLabel("Result"), 1, 4)
-        filter_grid.addWidget(self.result_combo, 1, 5)
-        filter_grid.addWidget(QLabel("Storage"), 1, 6)
-        filter_grid.addWidget(self.offline_combo, 1, 7)
-
-        filter_grid.addWidget(QLabel("Defect"), 2, 0)
-        filter_grid.addWidget(self.defect_edit, 2, 1, 1, 3)
 
         search_btn = QPushButton("Apply Filters")
         search_btn.setObjectName("primaryButton")
@@ -268,8 +279,29 @@ class InspectionHistoryPage(QWidget):
         clear_btn = QPushButton("Clear")
         clear_btn.setObjectName("secondaryButton")
         clear_btn.clicked.connect(self.clear_filters)
-        filter_grid.addWidget(search_btn, 2, 6)
-        filter_grid.addWidget(clear_btn, 2, 7)
+        for combo in (
+            self.sku_combo,
+            self.operator_combo,
+            self.result_combo,
+            self.offline_combo,
+        ):
+            configure_combo(combo)
+
+        filter_widgets = [
+            self.use_date_range,
+            field("From date", self.start_date),
+            field("To date", self.end_date),
+            field("Search", self.search_edit),
+            field("SKU", self.sku_combo),
+            field("Operator", self.operator_combo),
+            field("Result", self.result_combo),
+            field("Storage", self.offline_combo),
+            field("Defect", self.defect_edit),
+            search_btn,
+            clear_btn,
+        ]
+
+        reflow_grid(filter_grid, filter_widgets, 2)
         root.addWidget(filter_panel)
 
         splitter = QSplitter(Qt.Vertical)
@@ -320,7 +352,8 @@ class InspectionHistoryPage(QWidget):
         detail_header = QHBoxLayout()
         self.detail_title = QLabel("Select an inspection cycle")
         self.detail_title.setStyleSheet("font: 700 14px 'Segoe UI'; color:#172033;")
-        detail_header.addWidget(self.detail_title)
+        self.detail_title.setWordWrap(True)
+        detail_header.addWidget(self.detail_title, 1)
         detail_header.addStretch()
 
         self.export_csv_btn = QPushButton("CSV")
@@ -337,6 +370,8 @@ class InspectionHistoryPage(QWidget):
         detail_layout.addLayout(detail_header)
 
         self.tabs = QTabWidget()
+        configure_tabs(self.tabs)
+        self.tabs.setMinimumHeight(260)
         self.overview = QTextBrowser()
         self.tabs.addTab(self.overview, "Overview")
 
@@ -372,8 +407,23 @@ class InspectionHistoryPage(QWidget):
         image_layout.addLayout(image_pair)
         self.image_status = QLabel("Images are loaded only when requested.")
         self.image_status.setObjectName("pageSubtitle")
+        self.image_status.setWordWrap(True)
         image_layout.addWidget(self.image_status)
-        image_tab_index = self.tabs.addTab(image_tab, "Images")
+        image_scroll = scroll_container(
+            image_tab, "HistoryImagesScroll"
+        )
+        image_tab_index = self.tabs.addTab(
+            image_scroll, "Images"
+        )
+
+        def responsive_images(width):
+            set_stacked(image_toolbar, width < 520)
+            set_stacked(image_pair, width < 640)
+
+        bind_width(
+            image_scroll.viewport(),
+            responsive_images
+        )
         if self.maintenance_mode:
             self.tabs.setTabEnabled(image_tab_index, False)
             self.tabs.setTabToolTip(image_tab_index, "Image access is hidden for the Maintenance role.")
@@ -390,13 +440,70 @@ class InspectionHistoryPage(QWidget):
         detail_layout.addWidget(self.tabs)
         splitter.addWidget(detail_panel)
         splitter.setSizes([440, 360])
+        configure_combo(self.zone_combo)
+
+        configure_table(
+            self.table,
+            [130, 130, 140, 165, 115,
+             95, 75, 100, 100, 125]
+        )
+
+        configure_table(
+            self.zone_table,
+            [110, 110, 100, 80, 105, 110, 110]
+        )
+
+        self.table.setMinimumHeight(180)
+        splitter.setChildrenCollapsible(False)
+        splitter.setMinimumHeight(650)
+
         root.addWidget(splitter, 1)
+
+        self._phase2d_scroll = scroll_container(
+            content, "HistoryPageScroll"
+        )
+
+        outer.addWidget(self._phase2d_scroll, 1)
+
+        self._phase2d_summary_grid = summary_layout
+        self._phase2d_summary_cards = summary_cards
+        self._phase2d_image_pair = image_pair
+
+        def responsive_history(width):
+            reflow_grid(
+                summary_layout,
+                summary_cards,
+                summary_columns(width)
+            )
+
+            reflow_grid(
+                filter_grid,
+                filter_widgets,
+                filter_columns(width)
+            )
+
+            set_stacked(header, width < 650)
+            set_stacked(pagination, width < 450)
+
+        bind_width(
+            self._phase2d_scroll.viewport(),
+            responsive_history
+        )
+
+        bind_width(
+            detail_panel,
+            lambda width: set_stacked(
+                detail_header, width < 650
+            )
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
 
     @staticmethod
     def _image_box(text: str) -> QLabel:
-        label = QLabel(text)
+        label = FitPixmapLabel(text)
         label.setAlignment(Qt.AlignCenter)
-        label.setMinimumSize(300, 230)
+        label.setMinimumSize(0, 180)
         label.setStyleSheet("background:#101828; color:#D0D5DD; border-radius:8px; border:1px solid #344054;")
         return label
 
@@ -675,12 +782,16 @@ class InspectionHistoryPage(QWidget):
         if data:
             image = QImage.fromData(bytes(data))
             if not image.isNull():
-                pixmap = QPixmap.fromImage(image).scaled(
-                    max(200, label.width() - 12),
-                    max(180, label.height() - 12),
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
+                # Keep a bounded preview for responsive display.
+                # The original stored image is not modified.
+                if max(image.width(), image.height()) > 2560:
+                    image = image.scaled(
+                        2560, 2560,
+                        Qt.KeepAspectRatio,
+                        Qt.SmoothTransformation
+                    )
+
+                pixmap = QPixmap.fromImage(image)
                 label.setPixmap(pixmap)
                 label.setToolTip(f"{info.get('filename') or ''}\nSource: {info.get('source') or ''}")
                 return

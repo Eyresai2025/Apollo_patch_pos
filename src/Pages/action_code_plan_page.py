@@ -7,6 +7,24 @@ from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import Qt, QSize  # type: ignore
 from PyQt5.QtGui import QColor, QPixmap  # type: ignore
 from src.COMMON.config import get_config
+
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    WheelSafeComboBox,
+    FitPixmapLabel,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2d_ui import (
+    field,
+    configure_combo,
+)
+
+
 from PyQt5.QtWidgets import (  # type: ignore
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFrame, QLabel,
     QSizePolicy, QToolButton, QTableWidget, QTableWidgetItem,
@@ -207,7 +225,11 @@ class ActionCodePlanPage(QWidget):
                 font: 10px 'Segoe UI';
             }}
         """)
-        main_layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        content = QWidget()
+        main_layout = QVBoxLayout(content)
         main_layout.setContentsMargins(14, 14, 14, 14)
         main_layout.setSpacing(10)
 
@@ -220,8 +242,9 @@ class ActionCodePlanPage(QWidget):
         tl.setHorizontalSpacing(10)
         tl.setVerticalSpacing(8)
 
-        self.version_combo = QComboBox()
-        self.version_combo.setMinimumWidth(300)
+        self.version_combo = WheelSafeComboBox()
+        configure_combo(self.version_combo)
+        self.version_combo.setMinimumWidth(120)
         self.version_combo.currentIndexChanged.connect(self.on_version_changed)
         self.version_combo.setStyleSheet("""
             QComboBox {
@@ -234,7 +257,8 @@ class ActionCodePlanPage(QWidget):
         self.search_line.setPlaceholderText("Search condition, description, action code...")
         self.search_line.textChanged.connect(self.apply_filter)
 
-        self.side_filter = QComboBox()
+        self.side_filter = WheelSafeComboBox()
+        configure_combo(self.side_filter)
         self.side_filter.addItems(["ALL", "tread", "shoulder", "sidewall", "bead", "innerliner", "curing", "foreign_material"])
         self.side_filter.currentIndexChanged.connect(self.apply_filter)
         self.side_filter.setMinimumWidth(150)
@@ -264,25 +288,34 @@ class ActionCodePlanPage(QWidget):
         filter_label = QLabel("Filter")
         filter_label.setStyleSheet("font: 700 10px 'Segoe UI'; color: #495057;")
 
-        tl.addWidget(rev_label, 0, 0)
-        tl.addWidget(self.version_combo, 0, 1)
-        tl.addWidget(self.search_line, 0, 2)
-        tl.addWidget(filter_label, 0, 3)
-        tl.addWidget(self.side_filter, 0, 4)
-        tl.addWidget(self.btn_reload, 0, 5)
+        filter_panel = QWidget()
+        filter_grid = QGridLayout(filter_panel)
+
+        filters = [
+            field("Revision", self.version_combo),
+            field("Search", self.search_line),
+            field("Filter", self.side_filter),
+            self.btn_reload,
+        ]
+
+        reflow_grid(filter_grid, filters, 1)
+
+        tl.addWidget(filter_panel, 0, 0)
 
         action_row = QWidget()
-        ar = QHBoxLayout(action_row)
+        ar = QGridLayout(action_row)
         ar.setContentsMargins(0, 0, 0, 0)
         ar.setSpacing(8)
-        ar.addStretch()
-        ar.addWidget(self.btn_import_pdf)
-        ar.addWidget(self.btn_draft)
-        ar.addWidget(self.btn_save)
-        ar.addWidget(self.btn_delete_draft)
-        ar.addWidget(self.btn_publish)
-        tl.addWidget(action_row, 1, 0, 1, 6)
-        tl.setColumnStretch(2, 1)
+        actions = [
+            self.btn_import_pdf,
+            self.btn_draft,
+            self.btn_save,
+            self.btn_delete_draft,
+            self.btn_publish,
+        ]
+
+        reflow_grid(ar, actions, 1)
+        tl.addWidget(action_row, 1, 0)
 
         main_layout.addWidget(toolbar)
 
@@ -297,7 +330,12 @@ class ActionCodePlanPage(QWidget):
 
         title = QLabel("Action Code Plan - Quality Control Documentation")
         title.setStyleSheet(f"font: 800 13px 'Segoe UI'; color: {PURPLE};")
-        hl.addWidget(title, 0, 0, 1, 4)
+        title.setWordWrap(True)
+        hl.addWidget(title, 0, 0)
+
+        fields_holder = QWidget()
+        fields_grid = QGridLayout(fields_holder)
+        header_widgets = []
 
         fields = [
             ("document_name", "DOCUMENT NAME"), ("date_of_release", "DATE OF RELEASE"),
@@ -305,15 +343,20 @@ class ActionCodePlanPage(QWidget):
             ("revision_no", "REVISION NO."), ("process_owner", "PROCESS OWNER"),
             ("document_status", "DOCUMENT STATUS"), ("security_classification", "SECURITY CLASSIFICATION"),
         ]
-        for idx, (key, label) in enumerate(fields, start=1):
-            row = 1 + (idx - 1) // 2
-            col = 0 if idx % 2 == 1 else 2
-            hl.addWidget(self._label(label), row, col)
+        for key, label in fields:
+
             le = self._line()
             self.header_fields[key] = le
-            hl.addWidget(le, row, col + 1)
-        hl.setColumnStretch(1, 1)
-        hl.setColumnStretch(3, 1)
+
+            header_widgets.append(
+                field(label, le)
+            )
+
+        reflow_grid(
+            fields_grid, header_widgets, 1
+        )
+
+        hl.addWidget(fields_holder, 1, 0)
         main_layout.addWidget(self.header_frame)
 
         # ------------------------------------------------------------------
@@ -332,6 +375,7 @@ class ActionCodePlanPage(QWidget):
                 border-radius: 7px; padding: 7px 10px;
             }
         """)
+        self.status_label.setWordWrap(True)
         bl.addWidget(self.status_label)
 
         self.scroll_area = QScrollArea()
@@ -342,9 +386,48 @@ class ActionCodePlanPage(QWidget):
         self.scroll_layout = QVBoxLayout(self.scroll_content)
         self.scroll_layout.setContentsMargins(0, 0, 0, 0)
         self.scroll_layout.setSpacing(12)
-        self.scroll_area.setWidget(self.scroll_content)
-        bl.addWidget(self.scroll_area, 1)
+        bl.addWidget(self.scroll_content, 1)
         main_layout.addWidget(self.body_frame, 1)
+
+        self.scroll_area.deleteLater()
+
+        self.scroll_area = scroll_container(
+            content,
+            "OSCFullPageScroll"
+        )
+
+        outer.addWidget(self.scroll_area, 1)
+
+        self._wheel_guard = ScopedWheelGuard(self)
+
+        def responsive_osc(width):
+
+            reflow_grid(
+                filter_grid,
+                filters,
+                4 if width >= 1050 else
+                2 if width >= 560 else 1
+            )
+
+            reflow_grid(
+                ar,
+                actions,
+                5 if width >= 1200 else
+                3 if width >= 800 else
+                2 if width >= 500 else 1
+            )
+
+            reflow_grid(
+                fields_grid,
+                header_widgets,
+                4 if width >= 1200 else
+                2 if width >= 560 else 1
+            )
+
+        bind_width(
+            self.scroll_area.viewport(),
+            responsive_osc
+        )
 
     # ------------------------------------------------------------------
     # Load/reload
@@ -456,8 +539,19 @@ class ActionCodePlanPage(QWidget):
         # Important production UI rule:
         # page scroll only; each table expands to show all rows.
         table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded
+        )
+
+        table.setHorizontalScrollMode(
+            QAbstractItemView.ScrollPerPixel
+        )
+        table.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Fixed
+        )
+
+        table.setMinimumWidth(0)
         table.setEditTriggers(
             QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
             if self.is_draft else QAbstractItemView.NoEditTriggers
@@ -467,7 +561,8 @@ class ActionCodePlanPage(QWidget):
         h = table.horizontalHeader()
         h.setStretchLastSection(False)
         h.setSectionResizeMode(0, QHeaderView.Fixed)
-        h.setSectionResizeMode(1, QHeaderView.Stretch)
+        h.setSectionResizeMode(1, QHeaderView.Fixed)
+        h.resizeSection(1, 340)
         h.setSectionResizeMode(2, QHeaderView.Fixed)
         h.setSectionResizeMode(3, QHeaderView.Fixed)
         h.setSectionResizeMode(4, QHeaderView.Fixed)
@@ -504,7 +599,17 @@ class ActionCodePlanPage(QWidget):
             total_row_height += row_h
 
         # Header + rows + border. This removes the congested internal scrollbar.
-        table_height = 34 + total_row_height + 4
+        table.resizeRowsToContents()
+
+        table_height = (
+            h.sizeHint().height()
+            + sum(
+                table.rowHeight(row)
+                for row in range(table.rowCount())
+            )
+            + table.horizontalScrollBar().sizeHint().height()
+            + 8
+        )
         table.setMinimumHeight(table_height)
         table.setMaximumHeight(table_height)
         return table
@@ -561,10 +666,11 @@ class ActionCodePlanPage(QWidget):
         grid.setVerticalSpacing(10)
 
         max_show = min(len(images), 8)
+        tiles = []
 
         for idx, img in enumerate(images[:max_show]):
-            tile = QLabel()
-            tile.setMinimumSize(200, 125)
+            tile = FitPixmapLabel()
+            tile.setMinimumSize(140, 125)
             tile.setMaximumSize(240, 150)
             tile.setAlignment(Qt.AlignCenter)
             tile.setCursor(Qt.PointingHandCursor)
@@ -602,7 +708,8 @@ class ActionCodePlanPage(QWidget):
             # Popup loads from PostgreSQL, legacy GridFS, or fallback path.
             tile.mousePressEvent = lambda event, d=dict(img): self.open_image_popup(d)
 
-            grid.addWidget(tile, idx // 4, idx % 4)
+            tiles.append(tile)
+            grid.addWidget(tile, idx, 0)
 
         if len(images) > max_show:
             more = QLabel(f"+{len(images) - max_show} more images available")
@@ -612,9 +719,25 @@ class ActionCodePlanPage(QWidget):
                 border: none;
                 background: transparent;
             """)
-            grid.addWidget(more, (max_show // 4) + 1, 0, 1, 4)
+            more.setWordWrap(True)
+            outer.addWidget(more)
 
         outer.addWidget(grid_holder)
+
+        def responsive_gallery(width):
+
+            columns = (
+                4 if width >= 880 else
+                3 if width >= 650 else
+                2 if width >= 400 else 1
+            )
+
+            reflow_grid(grid, tiles, columns)
+
+        bind_width(
+            grid_holder,
+            responsive_gallery
+        )
 
         return frame
 
@@ -656,7 +779,12 @@ class ActionCodePlanPage(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle(title_text)
         dialog.setModal(False)
-        dialog.resize(980, 720)
+        available = dialog.screen().availableGeometry()
+
+        dialog.resize(
+            min(980, max(300, available.width() - 40)),
+            min(720, max(260, available.height() - 80))
+        )
         dialog.setStyleSheet("""
             QDialog { background: #f7f4ff; }
             QLabel#titleLabel {
@@ -686,19 +814,20 @@ class ActionCodePlanPage(QWidget):
 
         title = QLabel(title_text)
         title.setObjectName("titleLabel")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
 
-        img_label = QLabel()
+        img_label = FitPixmapLabel()
         img_label.setObjectName("imageLabel")
         img_label.setAlignment(Qt.AlignCenter)
-        img_label.setMinimumSize(900, 580)
+        img_label.setMinimumSize(0, 180)
         img_label.setPixmap(
             pix.scaled(
-                QSize(900, 580),
+                QSize(1600, 1200),
                 Qt.KeepAspectRatio,
                 Qt.SmoothTransformation,
             )

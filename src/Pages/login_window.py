@@ -20,6 +20,19 @@ try:
 except ImportError:
     MULTIMEDIA_AVAILABLE = False
 
+from src.UI.phase2a_ui import (
+    bind_width,
+    FitPixmapLabel,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2g_ui import (
+    fit_dialog,
+    dialog_layout,
+    configure_form,
+)
+
 from src.COMMON.security import SecurityService, UserPrincipal, get_security_service
 from src.COMMON.structured_logging import get_logger
 
@@ -83,7 +96,7 @@ class PasswordChangeDialog(QDialog):
         self.current_password = current_password
         self.setWindowTitle("Change Temporary Password")
         self.setModal(True)
-        self.setMinimumWidth(460)
+        fit_dialog(self, 520, 380)
         self.setStyleSheet("""
             QDialog { background:#0F172A; }
             QLabel { color:#E5E7EB; font:12px 'Segoe UI'; }
@@ -99,9 +112,10 @@ class PasswordChangeDialog(QDialog):
             QPushButton:hover { background:#1D4ED8; }
         """)
 
-        layout = QVBoxLayout(self)
+        layout = dialog_layout(self)
         title = QLabel("A new password is required before continuing.")
         title.setStyleSheet("font:bold 16px 'Segoe UI'; color:#F8FAFC;")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         rule = QLabel(
@@ -113,6 +127,7 @@ class PasswordChangeDialog(QDialog):
         layout.addWidget(rule)
 
         form = QFormLayout()
+        configure_form(form)
         self.new_password = QLineEdit()
         self.new_password.setEchoMode(QLineEdit.Password)
         self.confirm_password = QLineEdit()
@@ -175,13 +190,25 @@ class LoginWindow(QDialog):
         )
         self.setWindowFlags(flags)
 
-        screen = QApplication.primaryScreen().availableGeometry()
+        screen = (
+            self.screen() or QApplication.primaryScreen()
+        ).availableGeometry()
         self.screen_w = screen.width()
         self.screen_h = screen.height()
-        self.ui_scale = min(self.screen_w / 1920.0, self.screen_h / 1080.0)
+        self.ui_scale = max(
+            0.9,
+            min(
+                1.25,
+                self.screen_w / 1920.0,
+                self.screen_h / 1080.0
+            )
+        )
 
         self.resize(int(self.screen_w * 0.98), int(self.screen_h * 0.94))
-        self.setMinimumSize(int(self.screen_w * 0.80), int(self.screen_h * 0.80))
+        self.setMinimumSize(
+            min(320, self.screen_w),
+            min(240, self.screen_h)
+        )
 
         # Open maximized, but keep the inner login panel centered and controlled
         QTimer.singleShot(0, self.showMaximized)
@@ -205,329 +232,998 @@ class LoginWindow(QDialog):
         return max(1, int(value * self.ui_scale))
 
     def _build_ui(self):
-        root_layout = QHBoxLayout(self)
-        root_layout.setContentsMargins(self.s(8), self.s(8), self.s(8), self.s(8))
-        root_layout.setSpacing(0)
 
-        radius = self.s(24)
+        from pathlib import Path
 
-        # Left panel
-        left_frame = QFrame()
-        left_frame.setMinimumWidth(self.s(400))
-        left_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        left_frame.setStyleSheet(f"""
-            QFrame {{
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 #050B1E,
-                    stop:0.4 #071633,
-                    stop:1 #091E3F);
-                border-top-left-radius: {radius}px;
-                border-bottom-left-radius: {radius}px;
-                border-top-right-radius: 0px;
-                border-bottom-right-radius: 0px;
-            }}
+        from PyQt5.QtCore import Qt, QRectF, QSize, QPointF
+
+        from PyQt5.QtGui import (
+            QColor, QPainter, QPainterPath, QPen,
+            QPixmap, QMovie, QIcon, QLinearGradient
+        )
+
+        from PyQt5.QtWidgets import (
+            QWidget, QFrame, QLabel, QLineEdit,
+            QPushButton, QVBoxLayout, QHBoxLayout,
+            QSizePolicy, QScrollArea
+        )
+
+        from src.UI.phase2a_ui import bind_width
+
+        assets = Path(self.media_path) / "img"
+
+        # Adjust only this value if the GIF contains
+        # text above the tyre.
+        GIF_CROP_TOP = 0.50
+
+        # ==================================================
+        # Custom gradient background
+        # ==================================================
+
+        class LoginBackground(QWidget):
+
+            def paintEvent(self, event):
+
+                painter = QPainter(self)
+
+                painter.setRenderHint(
+                    QPainter.Antialiasing
+                )
+
+                w = self.width()
+                h = self.height()
+
+                gradient = QLinearGradient(
+                    0, 0, w, h
+                )
+
+                gradient.setColorAt(
+                    0, QColor("#F7F8FF")
+                )
+
+                gradient.setColorAt(
+                    0.6, QColor("#EEEAFB")
+                )
+
+                gradient.setColorAt(
+                    1, QColor("#E6D7FA")
+                )
+
+                painter.fillRect(
+                    self.rect(), gradient
+                )
+
+                for offset, color in (
+                    (0, "#E1D2FA"),
+                    (65, "#D0B4F3"),
+                    (130, "#B984DF"),
+                ):
+
+                    wave = QPainterPath()
+
+                    wave.moveTo(
+                        0, h * 0.85 + offset
+                    )
+
+                    wave.cubicTo(
+                        w * 0.35, h * 0.65 + offset,
+                        w * 0.65, h * 1.10,
+                        w, h * 0.66 + offset
+                    )
+
+                    wave.lineTo(w, h)
+                    wave.lineTo(0, h)
+                    wave.closeSubpath()
+
+                    painter.fillPath(
+                        wave, QColor(color)
+                    )
+
+                painter.end()
+
+        # ==================================================
+        # Animated tyre display
+        # ==================================================
+
+        class AnimatedTyre(QWidget):
+
+            def __init__(self, gif_path, parent=None):
+
+                super().__init__(parent)
+
+                self.setMinimumHeight(210)
+
+                self.setSizePolicy(
+                    QSizePolicy.Ignored,
+                    QSizePolicy.Expanding
+                )
+
+                self.movie = QMovie(str(gif_path))
+                self.movie.setParent(self)
+
+                self.movie.setCacheMode(
+                    QMovie.CacheNone
+                )
+
+                self.movie.frameChanged.connect(
+                    lambda _: self.update()
+                )
+
+            def sizeHint(self):
+                return QSize(480, 280)
+
+            def set_playing(self, enabled):
+
+                if not self.movie.isValid():
+                    return
+
+                if enabled:
+
+                    if self.movie.state() == QMovie.Paused:
+                        self.movie.setPaused(False)
+
+                    elif self.movie.state() != QMovie.Running:
+                        self.movie.start()
+
+                elif self.movie.state() == QMovie.Running:
+
+                    self.movie.setPaused(True)
+
+            def paintEvent(self, event):
+
+                painter = QPainter(self)
+
+                painter.setRenderHint(
+                    QPainter.Antialiasing
+                )
+
+                painter.setRenderHint(
+                    QPainter.SmoothPixmapTransform
+                )
+
+                w = self.width()
+                h = self.height()
+
+                if w <= 0 or h <= 0:
+                    return
+
+                target = QRectF(0, 0, w, h)
+
+                clip = QPainterPath()
+                clip.addRoundedRect(target, 16, 16)
+
+                painter.setClipPath(clip)
+
+                painter.fillRect(
+                    target, QColor("#35165C")
+                )
+
+                pix = self.movie.currentPixmap()
+
+                if pix.isNull():
+
+                    painter.setPen(QColor("#E9DDF8"))
+
+                    painter.drawText(
+                        self.rect(),
+                        Qt.AlignCenter,
+                        "Apollo Tyre Inspection"
+                    )
+
+                    return
+
+                # Crop the original branding text.
+                # The GIF file itself is not modified.
+
+                sw = float(pix.width())
+                sh = float(pix.height())
+
+                crop_y = sh * GIF_CROP_TOP
+
+                source = QRectF(
+                    0,
+                    crop_y,
+                    sw,
+                    max(1, sh - crop_y)
+                )
+
+                # Preserve aspect ratio without stretching.
+
+                target_ratio = w / h
+
+                source_ratio = (
+                    source.width() / source.height()
+                )
+
+                if source_ratio > target_ratio:
+
+                    new_width = (
+                        source.height() * target_ratio
+                    )
+
+                    source.setX(
+                        (sw - new_width) / 2
+                    )
+
+                    source.setWidth(new_width)
+
+                else:
+
+                    new_height = (
+                        source.width() / target_ratio
+                    )
+
+                    source.setHeight(new_height)
+
+                painter.drawPixmap(
+                    target,
+                    pix,
+                    source
+                )
+
+                # Blend the GIF into the purple panel.
+
+                fade = QLinearGradient(
+                    0, 0, 0, min(85, h / 3)
+                )
+
+                fade.setColorAt(
+                    0, QColor("#40206D")
+                )
+
+                fade.setColorAt(
+                    1, QColor(64, 32, 109, 0)
+                )
+
+                painter.fillRect(
+                    QRectF(
+                        0, 0, w, min(85, h / 3)
+                    ),
+                    fade
+                )
+
+                painter.end()
+
+        # ==================================================
+        # Input field icons
+        # ==================================================
+
+        def make_icon(kind):
+
+            pix = QPixmap(24, 24)
+            pix.fill(Qt.transparent)
+
+            painter = QPainter(pix)
+
+            painter.setRenderHint(
+                QPainter.Antialiasing
+            )
+
+            pen = QPen(QColor("#79738D"), 1.7)
+
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+
+            if kind == "user":
+
+                painter.drawEllipse(
+                    QRectF(8, 3, 8, 8)
+                )
+
+                painter.drawRoundedRect(
+                    QRectF(4, 14, 16, 7),
+                    3, 3
+                )
+
+            elif kind == "lock":
+
+                painter.drawRoundedRect(
+                    QRectF(5, 10, 14, 11),
+                    2, 2
+                )
+
+                painter.drawArc(
+                    QRectF(8, 2, 8, 15),
+                    0, 180 * 16
+                )
+
+                painter.drawPoint(
+                    QPointF(12, 15)
+                )
+
+            elif kind in ("eye", "eye_off"):
+
+                eye = QPainterPath()
+
+                eye.moveTo(2, 12)
+
+                eye.quadTo(12, 1, 22, 12)
+                eye.quadTo(12, 23, 2, 12)
+
+                painter.drawPath(eye)
+
+                painter.drawEllipse(
+                    QRectF(9, 9, 6, 6)
+                )
+
+                if kind == "eye_off":
+
+                    painter.drawLine(
+                        QPointF(3, 3),
+                        QPointF(21, 21)
+                    )
+
+            painter.end()
+
+            return QIcon(pix)
+
+        # ==================================================
+        # Application style
+        # ==================================================
+
+        self.setObjectName("ApolloFinalLogin")
+
+        self.setWindowIcon(
+            QIcon(str(assets / "Apollo.ico"))
+        )
+
+        self.setStyleSheet("""
+            QDialog#ApolloFinalLogin {
+                background: #F4F1FC;
+            }
+
+            QScrollArea#LoginScroll {
+                border: none;
+                background: transparent;
+            }
+
+            QFrame#LoginCard {
+                background: white;
+                border: 1px solid #D9D5E6;
+                border-radius: 22px;
+            }
+
+            QFrame#BrandPanel {
+                background: qlineargradient(
+                    x1:0, y1:0, x2:1, y2:1,
+                    stop:0 #35144F,
+                    stop:0.6 #532580,
+                    stop:1 #40206D
+                );
+                border: none;
+                border-radius: 18px;
+            }
+
+            QLabel {
+                background: transparent;
+                border: none;
+                color: #344054;
+                font: 14px 'Segoe UI';
+            }
+
+            QLineEdit {
+                background: #F8F8FC;
+                color: #172033;
+                border: 1px solid #CCC8DB;
+                border-radius: 10px;
+                padding: 9px 12px;
+                font: 15px 'Segoe UI';
+            }
+
+            QLineEdit:focus {
+                background: white;
+                border: 2px solid #8950B7;
+            }
+
+            QPushButton#SignIn {
+                background: #681A90;
+                color: white;
+                border: none;
+                border-radius: 10px;
+                font: 700 16px 'Segoe UI';
+            }
+
+            QPushButton#SignIn:hover {
+                background: #8032AB;
+            }
+
+            QPushButton#SignIn:pressed {
+                background: #50136F;
+            }
+
+            QPushButton#SignIn:disabled {
+                background: #B6A3CB;
+            }
+
+            QPushButton#Forgot {
+                background: transparent;
+                border: none;
+                color: #681A90;
+                font: 600 13px 'Segoe UI';
+                padding: 4px;
+            }
+
+            QPushButton#Forgot:hover {
+                text-decoration: underline;
+            }
+
+            QScrollBar:vertical {
+                background: #F0EBF8;
+                width: 10px;
+            }
+
+            QScrollBar::handle:vertical {
+                background: #C7B2DC;
+                border-radius: 5px;
+                min-height: 25px;
+            }
+
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
         """)
-        left_layout = QVBoxLayout(left_frame)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(0)
 
-        # Right panel
-        right_frame = QFrame()
-        right_frame.setMinimumWidth(self.s(400))
-        right_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        right_frame.setStyleSheet(f"""
-            QFrame {{
-                background-color: #0F172A;
-                border-top-right-radius: {radius}px;
-                border-bottom-right-radius: {radius}px;
-                border-top-left-radius: 0px;
-                border-bottom-left-radius: 0px;
-            }}
-        """)
-        right_layout = QVBoxLayout(right_frame)
-        right_layout.setContentsMargins(self.s(28), self.s(24), self.s(28), self.s(24))
-        right_layout.setSpacing(self.s(14))
+        # ==================================================
+        # Responsive page container
+        # ==================================================
 
-        # -------- FULLCARD MEDIA (GIF / MP4 / IMAGE) --------
-        # gif_path = os.path.join(self.media_path, "img", "login_ai.gif")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
 
-        PROJECT_ROOT = Path(__file__).resolve().parents[2]
-        gif_path = str(PROJECT_ROOT / "img" / "login_ai.gif")
-        mp4_path = os.path.join(self.media_path, "img", "login_ai.mp4")
-        jpg_path = os.path.join(self.media_path, "img", "login_ai.jpg")
+        scroll = QScrollArea()
 
-        media_container = QWidget()
-        media_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        media_layout = QVBoxLayout(media_container)
-        media_layout.setContentsMargins(0, 0, 0, 0)
-        media_layout.setSpacing(0)
+        scroll.setObjectName("LoginScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
 
-        if os.path.exists(gif_path):
-            self.movie = QMovie(gif_path)
-            self.movie.setCacheMode(QMovie.CacheAll)
-            gif_label = AnimatedLabel(self.movie)
-            gif_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            media_layout.addWidget(gif_label)
-            self.movie.start()
+        scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
 
-        elif os.path.exists(mp4_path) and MULTIMEDIA_AVAILABLE:
-            self.video_widget = QVideoWidget()
-            self.video_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        background = LoginBackground()
 
-            self.playlist = QMediaPlaylist(self)
-            self.playlist.addMedia(QMediaContent(QUrl.fromLocalFile(mp4_path)))
-            self.playlist.setPlaybackMode(QMediaPlaylist.Loop)
+        scroll.setWidget(background)
+        root.addWidget(scroll)
 
-            self.player = QMediaPlayer(self)
-            self.player.setVideoOutput(self.video_widget)
-            self.player.setPlaylist(self.playlist)
-            self.player.play()
+        background_layout = QVBoxLayout(background)
 
-            media_layout.addWidget(self.video_widget)
+        background_layout.setContentsMargins(
+            24, 24, 24, 24
+        )
 
-        elif os.path.exists(jpg_path):
-            img_label = QLabel()
-            img_label.setAlignment(Qt.AlignCenter)
-            img_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            pix = QPixmap(jpg_path)
-            img_label.setPixmap(
-                pix.scaled(
-                    int(self.screen_w * 0.36),
-                    int(self.screen_h * 0.62),
+        background_layout.addStretch(1)
+
+        center = QHBoxLayout()
+        center.addStretch(1)
+
+        card = QFrame()
+        card.setObjectName("LoginCard")
+
+        card_layout = QHBoxLayout(card)
+        card_layout.setContentsMargins(4, 4, 4, 4)
+        card_layout.setSpacing(0)
+
+        center.addWidget(card)
+
+        center.addStretch(1)
+
+        background_layout.addLayout(center)
+        background_layout.addStretch(1)
+
+        # ==================================================
+        # Left branding panel
+        # ==================================================
+
+        brand = QFrame()
+        brand.setObjectName("BrandPanel")
+
+        brand_layout = QVBoxLayout(brand)
+        brand_layout.setContentsMargins(0, 0, 0, 0)
+        brand_layout.setSpacing(0)
+
+        brand_content = QWidget()
+
+        bc = QVBoxLayout(brand_content)
+
+        bc.setContentsMargins(
+            30, 30, 30, 15
+        )
+
+        bc.setSpacing(12)
+
+        logo_row = QHBoxLayout()
+        logo_row.setSpacing(12)
+
+        apollo_logo = QLabel()
+        eyres_logo = QLabel()
+
+        for label in (apollo_logo, eyres_logo):
+
+            label.setAlignment(Qt.AlignCenter)
+
+            label.setMinimumWidth(0)
+            label.setFixedHeight(60)
+
+            label.setSizePolicy(
+                QSizePolicy.Ignored,
+                QSizePolicy.Fixed
+            )
+
+        apollo_pixmap = QPixmap(
+            str(assets / "Apollo_white-removebg-preview.png")
+        )
+
+        eyres_pixmap = QPixmap(
+            str(assets / "eyres_white_transparent.png")
+        )
+
+        logo_row.addWidget(apollo_logo, 1)
+
+        separator = QFrame()
+        separator.setFixedSize(1, 38)
+
+        separator.setStyleSheet(
+            "background:#BA9BD7;"
+        )
+
+        logo_row.addWidget(separator)
+
+        logo_row.addWidget(eyres_logo, 1)
+
+        bc.addLayout(logo_row)
+
+        bc.addSpacing(18)
+
+        brand_title = QLabel("EyRes QC+")
+
+        brand_title.setWordWrap(True)
+
+        brand_title.setStyleSheet(
+            "color:white;"
+            "font:800 40px 'Segoe UI';"
+        )
+
+        bc.addWidget(brand_title)
+
+        brand_subtitle = QLabel(
+            "INTELLIGENT TYRE INSPECTION"
+        )
+
+        brand_subtitle.setWordWrap(True)
+
+        brand_subtitle.setStyleSheet(
+            "color:#E8D9F5;"
+            "font:600 12px 'Segoe UI';"
+            "letter-spacing:2px;"
+        )
+
+        bc.addWidget(brand_subtitle)
+
+        bc.addSpacing(12)
+
+        features = [
+            ("login_ai_inspection.png", "AI-powered visual inspection"),
+            ("login_quality_management.png", "Integrated quality management"),
+            ("login_industrial_workspace.png", "Industrial inspection workspace"),
+        ]
+
+        for symbol, description in features:
+
+            row = QHBoxLayout()
+            row.setSpacing(12)
+
+            icon_box = QLabel()
+
+            icon_pixmap = QPixmap(str(assets / symbol))
+
+            icon_box.setPixmap(
+                icon_pixmap.scaled(
+                    24, 24,
                     Qt.KeepAspectRatio,
                     Qt.SmoothTransformation
                 )
             )
-            media_layout.addWidget(img_label)
 
-        else:
-            img_label = QLabel("AI IMAGE\n(put 'login_ai.gif' in media/img)")
-            img_label.setAlignment(Qt.AlignCenter)
-            img_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            img_label.setStyleSheet(
-                f"color:#6B7280; font: {self.s(12)}px 'Segoe UI';"
+            icon_box.setFixedSize(38, 38)
+            icon_box.setAlignment(Qt.AlignCenter)
+
+            icon_box.setStyleSheet(
+                "background:rgba(255,255,255,30);"
+                "color:white;"
+                "border-radius:9px;"
+                "font:700 12px 'Segoe UI';"
             )
-            media_layout.addWidget(img_label)
 
-        left_layout.addWidget(media_container)
+            text = QLabel(description)
 
-        # Header
-        header = QLabel("Welcome back")
-        header.setStyleSheet(
-            f"color: #E5E7EB; font: bold {self.s(22)}px 'Segoe UI';"
+            text.setWordWrap(True)
+
+            text.setStyleSheet(
+                "color:#F5EDFF;"
+                "font:14px 'Segoe UI';"
+            )
+
+            row.addWidget(icon_box)
+            row.addWidget(text, 1)
+
+            bc.addLayout(row)
+
+        brand_layout.addWidget(brand_content)
+
+        # ==================================================
+        # Load the existing GIF
+        # ==================================================
+
+        gif_path = assets / "login_ai.gif"
+
+        if not gif_path.is_file():
+
+            gif_path = (
+                Path(__file__).resolve().parents[2]
+                / "img"
+                / "login_ai.gif"
+            )
+
+        tyre = AnimatedTyre(gif_path)
+
+        self.movie = tyre.movie
+
+        brand_layout.addWidget(tyre, 1)
+
+        card_layout.addWidget(brand)
+
+        # ==================================================
+        # Right authentication panel
+        # ==================================================
+
+        form_panel = QWidget()
+
+        form_layout = QVBoxLayout(form_panel)
+
+        form_layout.setContentsMargins(
+            46, 38, 46, 38
         )
-        right_layout.addWidget(header)
 
-        sub = QLabel("Login to access Apollo Smart QC+. User accounts are managed by an Administrator.")
-        sub.setWordWrap(True)
-        sub.setStyleSheet(
-            f"color: #9CA3AF; font: {self.s(12)}px 'Segoe UI';"
+        form_layout.setSpacing(12)
+
+        form_layout.addStretch(1)
+
+        title = QLabel("Welcome back")
+        title.setWordWrap(True)
+
+        title.setStyleSheet(
+            "color:#171331;"
+            "font:800 36px 'Segoe UI';"
         )
-        right_layout.addWidget(sub)
 
-        # Tabs
-        tabs = QTabWidget()
-        tabs.setDocumentMode(True)
-        tabs.setTabPosition(QTabWidget.North)
-        tabs.setStyleSheet(f"""
-            QTabWidget::pane {{
-                border: none;
-            }}
-            QTabBar {{
-                qproperty-drawBase: 0;
-                border: none;
-            }}
-            QTabBar::tab {{
-                background: transparent;
-                color: #9CA3AF;
-                padding: {self.s(6)}px {self.s(18)}px;
-                font: {self.s(13)}px 'Segoe UI';
-                min-width: {self.s(80)}px;
-                min-height: {self.s(28)}px;
-                margin-top: {self.s(6)}px;
-                border: none;
-            }}
-            QTabBar::tab:selected {{
-                color: #38BDF8;
-                border-bottom: 2px solid #38BDF8;
-            }}
-        """)
+        form_layout.addWidget(title)
 
-        # ----- Login tab -----
-        login_tab = QWidget()
-        login_layout = QVBoxLayout(login_tab)
-        login_layout.setContentsMargins(0, self.s(10), 0, 0)
-        login_layout.setSpacing(self.s(10))
+        subtitle = QLabel(
+            "Sign in to your Apollo workspace."
+        )
 
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignLeft)
-        form.setFormAlignment(Qt.AlignTop)
-        form.setVerticalSpacing(self.s(12))
-        form.setHorizontalSpacing(self.s(12))
+        subtitle.setWordWrap(True)
+
+        subtitle.setStyleSheet(
+            "color:#77758C;"
+            "font:15px 'Segoe UI';"
+        )
+
+        form_layout.addWidget(subtitle)
+
+        form_layout.addSpacing(20)
+
+        # Username
+
+        user_label = QLabel("Username or email")
+
+        user_label.setStyleSheet(
+            "color:#201B35;"
+            "font:600 14px 'Segoe UI';"
+        )
+
+        form_layout.addWidget(user_label)
 
         self.login_identifier = QLineEdit()
-        self.login_identifier.setPlaceholderText("Username or Email")
-        self._style_line_edit(self.login_identifier)
+
+        self.login_identifier.setPlaceholderText(
+            "Enter username or email"
+        )
+
+        self.login_identifier.setMinimumHeight(50)
+
+        self.login_identifier.addAction(
+            make_icon("user"),
+            QLineEdit.LeadingPosition
+        )
+
+        form_layout.addWidget(
+            self.login_identifier
+        )
+
+        form_layout.addSpacing(8)
+
+        # Password
+
+        password_label = QLabel("Password")
+
+        password_label.setStyleSheet(
+            "color:#201B35;"
+            "font:600 14px 'Segoe UI';"
+        )
+
+        form_layout.addWidget(password_label)
 
         self.login_password = QLineEdit()
-        self.login_password.setEchoMode(QLineEdit.Password)
-        self.login_password.setPlaceholderText("Password")
-        self._style_line_edit(self.login_password)
-        self.login_password.returnPressed.connect(self._handle_login)
 
-        login_user_label = QLabel("User / Email")
-        login_user_label.setStyleSheet(
-            f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';"
+        self.login_password.setEchoMode(
+            QLineEdit.Password
         )
 
-        login_pwd_label = QLabel("Password")
-        login_pwd_label.setStyleSheet(
-            f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';"
+        self.login_password.setPlaceholderText(
+            "Enter your password"
         )
 
-        form.addRow(login_user_label, self.login_identifier)
-        form.addRow(login_pwd_label, self.login_password)
-        login_layout.addLayout(form)
+        self.login_password.setMinimumHeight(50)
 
-        forgot = ClickableLabel("<a style='color:#60A5FA; text-decoration:none;'>Forgot password?</a>")
-        forgot.setTextInteractionFlags(Qt.TextBrowserInteraction)
-        forgot.linkActivated.connect(self._open_forgot_password_dialog)
-        forgot.setStyleSheet(f"margin-top: {self.s(4)}px; font: {self.s(12)}px 'Segoe UI';")
-        login_layout.addWidget(forgot, alignment=Qt.AlignRight)
+        self.login_password.addAction(
+            make_icon("lock"),
+            QLineEdit.LeadingPosition
+        )
 
-        login_layout.addSpacing(self.s(8))
+        password_action = (
+            self.login_password.addAction(
+                make_icon("eye"),
+                QLineEdit.TrailingPosition
+            )
+        )
+
+        password_action.setText("Show password")
+        password_action.setToolTip("Show password")
+        password_action.setCheckable(True)
+
+        def toggle_password(visible):
+
+            self.login_password.setEchoMode(
+                QLineEdit.Normal
+                if visible
+                else QLineEdit.Password
+            )
+
+            password_action.setIcon(
+                make_icon(
+                    "eye_off" if visible else "eye"
+                )
+            )
+
+            caption = (
+                "Hide password"
+                if visible
+                else "Show password"
+            )
+
+            password_action.setText(caption)
+            password_action.setToolTip(caption)
+
+        password_action.toggled.connect(
+            toggle_password
+        )
+
+        form_layout.addWidget(
+            self.login_password
+        )
+
+        self.login_identifier.returnPressed.connect(
+            lambda: self.login_password.setFocus()
+        )
+
+        self.login_password.returnPressed.connect(
+            self._handle_login
+        )
+
+        # Forgot password
+
+        forgot = QPushButton("Forgot password?")
+        forgot.setObjectName("Forgot")
+
+        forgot.setAutoDefault(False)
+
+        forgot.setCursor(Qt.PointingHandCursor)
+
+        forgot.clicked.connect(
+            self._open_forgot_password_dialog
+        )
+
+        form_layout.addWidget(
+            forgot, 0, Qt.AlignRight
+        )
+
+        form_layout.addSpacing(12)
+
+        # Sign in
 
         self.login_btn = QPushButton("Sign In")
-        self.login_btn.clicked.connect(self._handle_login)
-        self.login_btn.setCursor(Qt.PointingHandCursor)
-        self.login_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.login_btn.setFixedHeight(self.s(48))
-        self.login_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: #2563EB;
-                color: white;
-                font: bold {self.s(14)}px 'Segoe UI';
-                border-radius: {self.s(24)}px;
-            }}
-            QPushButton:hover {{
-                background-color: #1D4ED8;
-            }}
-            QPushButton:pressed {{
-                background-color: #1E40AF;
-            }}
-        """)
-        login_layout.addWidget(self.login_btn)
 
-        login_layout.addItem(QSpacerItem(20, 10, QSizePolicy.Minimum, QSizePolicy.Expanding))
-        tabs.addTab(login_tab, "Login")
+        self.login_btn.setObjectName("SignIn")
+        self.login_btn.setFixedHeight(52)
+        self.login_btn.setAutoDefault(False)
 
-        # ----- Sign Up tab -----
-        signup_tab = QWidget()
-        signup_layout = QVBoxLayout(signup_tab)
-        signup_layout.setContentsMargins(0, self.s(10), 0, 0)
-        signup_layout.setSpacing(self.s(10))
-
-        s_form = QFormLayout()
-        s_form.setLabelAlignment(Qt.AlignLeft)
-        s_form.setFormAlignment(Qt.AlignTop)
-        s_form.setVerticalSpacing(self.s(12))
-        s_form.setHorizontalSpacing(self.s(12))
-
-        self.s_fullname = QLineEdit()
-        self.s_fullname.setPlaceholderText("Full Name")
-        self._style_line_edit(self.s_fullname)
-
-        self.s_username = QLineEdit()
-        self.s_username.setPlaceholderText("Unique username")
-        self._style_line_edit(self.s_username)
-
-        self.s_email = QLineEdit()
-        self.s_email.setPlaceholderText("Email")
-        self._style_line_edit(self.s_email)
-
-        self.s_password = QLineEdit()
-        self.s_password.setPlaceholderText("Password (5–10 characters)")
-        self.s_password.setEchoMode(QLineEdit.Password)
-        self._style_line_edit(self.s_password)
-
-        self.s_confirm = QLineEdit()
-        self.s_confirm.setPlaceholderText("Confirm password")
-        self.s_confirm.setEchoMode(QLineEdit.Password)
-        self._style_line_edit(self.s_confirm)
-
-        s_full_lbl = QLabel("Full Name")
-        s_full_lbl.setStyleSheet(f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';")
-
-        s_user_lbl = QLabel("Username")
-        s_user_lbl.setStyleSheet(f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';")
-
-        s_email_lbl = QLabel("Email")
-        s_email_lbl.setStyleSheet(f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';")
-
-        s_pwd_lbl = QLabel("Password")
-        s_pwd_lbl.setStyleSheet(f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';")
-
-        s_cpwd_lbl = QLabel("Confirm")
-        s_cpwd_lbl.setStyleSheet(f"color:#E5E7EB; font: {self.s(12)}px 'Segoe UI';")
-
-        s_form.addRow(s_full_lbl, self.s_fullname)
-        s_form.addRow(s_user_lbl, self.s_username)
-        s_form.addRow(s_email_lbl, self.s_email)
-        s_form.addRow(s_pwd_lbl, self.s_password)
-        s_form.addRow(s_cpwd_lbl, self.s_confirm)
-
-        signup_layout.addLayout(s_form)
-
-        signup_btn = QPushButton("Create Account")
-        signup_btn.clicked.connect(self._handle_signup)
-        signup_btn.setCursor(Qt.PointingHandCursor)
-        signup_btn.setFixedHeight(self.s(48))
-        signup_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        signup_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: #22C55E;
-                color: white;
-                font: bold {self.s(14)}px 'Segoe UI';
-                border-radius: {self.s(24)}px;
-            }}
-            QPushButton:hover {{
-                background-color: #16A34A;
-            }}
-            QPushButton:pressed {{
-                background-color: #15803D;
-            }}
-        """)
-        signup_layout.addWidget(signup_btn)
-
-        signup_layout.addItem(QSpacerItem(20, 10, QSizePolicy.Minimum, QSizePolicy.Expanding))
-        tabs.addTab(signup_tab, "Sign Up")
-
-        right_layout.addWidget(tabs)
-        right_layout.addStretch(1)
-
-        footer = QLabel("© Radome Technologies & Apollo Tyres")
-        footer.setStyleSheet(
-            f"color:#6B7280; font: {self.s(11)}px 'Segoe UI';"
+        self.login_btn.setCursor(
+            Qt.PointingHandCursor
         )
-        right_layout.addWidget(footer, alignment=Qt.AlignRight)
 
-        # Center wrapper: bigger than before, but still controlled
-        panel_wrap = QWidget()
-        panel_wrap.setMinimumWidth(int(self.screen_w * 0.82))
-        panel_wrap.setMaximumWidth(int(self.screen_w * 0.88))
-        panel_wrap.setMinimumHeight(int(self.screen_h * 0.74))
-        panel_wrap.setMaximumHeight(int(self.screen_h * 0.86))
-        panel_wrap.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.login_btn.clicked.connect(
+            self._handle_login
+        )
 
-        panel_layout = QHBoxLayout(panel_wrap)
-        panel_layout.setContentsMargins(0, 0, 0, 0)
-        panel_layout.setSpacing(0)
-        panel_layout.addWidget(left_frame, 11)
-        panel_layout.addWidget(right_frame, 9)
+        form_layout.addWidget(self.login_btn)
 
-        root_layout.addStretch(1)
-        root_layout.addWidget(panel_wrap, 0, Qt.AlignCenter)
-        root_layout.addStretch(1)
+        form_layout.addSpacing(10)
+
+        line = QFrame()
+        line.setFixedHeight(1)
+
+        line.setStyleSheet(
+            "background:#E3DFEC;"
+        )
+
+        form_layout.addWidget(line)
+
+        account_note = QLabel(
+            "Accounts are managed by your Administrator."
+        )
+
+        account_note.setAlignment(Qt.AlignCenter)
+        account_note.setWordWrap(True)
+
+        account_note.setStyleSheet(
+            "color:#69657D;"
+            "font:12px 'Segoe UI';"
+        )
+
+        form_layout.addWidget(account_note)
+
+        footer = QLabel(
+            "© Eyres.AI Solutions Pvt Ltd & Apollo Tyres"
+        )
+
+        footer.setAlignment(Qt.AlignCenter)
+        footer.setWordWrap(True)
+
+        footer.setStyleSheet(
+            "color:#8A859C;"
+            "font:11px 'Segoe UI';"
+        )
+
+        form_layout.addWidget(footer)
+
+        form_layout.addStretch(1)
+
+        card_layout.addWidget(form_panel, 1)
+
+        # ==================================================
+        # Responsive geometry
+        # ==================================================
+
+        def resize_login(width):
+
+            compact = width < 920
+
+            margin = 12 if compact else 24
+
+            background_layout.setContentsMargins(
+                margin, margin, margin, margin
+            )
+
+            available = max(
+                1, width - 2 * margin
+            )
+
+            card_width = min(
+                540 if compact else 1440,
+                available
+            )
+
+            card.setFixedWidth(card_width)
+
+            brand.setVisible(not compact)
+
+            tyre.set_playing(not compact)
+
+            if compact:
+
+                card.setMinimumHeight(0)
+
+                form_layout.setContentsMargins(
+                    22, 26, 22, 26
+                )
+
+            else:
+
+                brand_width = int(
+                    card_width * 0.44
+                )
+
+                brand.setFixedWidth(brand_width)
+
+                card.setMinimumHeight(650)
+
+                form_layout.setContentsMargins(
+                    46, 38, 46, 38
+                )
+
+                logo_width = max(
+                    90,
+                    min(
+                        220,
+                        (brand_width - 110) // 2
+                    )
+                )
+
+                for label, pix, fallback in (
+                    (
+                        apollo_logo,
+                        apollo_pixmap,
+                        "Apollo Tyres"
+                    ),
+                    (
+                        eyres_logo,
+                        eyres_pixmap,
+                        "EyRes.AI"
+                    ),
+                ):
+
+                    if pix.isNull():
+
+                        label.setText(fallback)
+
+                        label.setStyleSheet(
+                            "color:white;"
+                            "font:700 17px 'Segoe UI';"
+                        )
+
+                    else:
+
+                        label.setPixmap(
+                            pix.scaled(
+                                QSize(logo_width, 60),
+                                Qt.KeepAspectRatio,
+                                Qt.SmoothTransformation
+                            )
+                        )
+
+            card.updateGeometry()
+            background.updateGeometry()
+
+        self._final_login_scroll = scroll
+        self._final_login_card = card
+
+        resize_login(max(1, self.width()))
+
+        bind_width(
+            scroll.viewport(),
+            resize_login
+        )
+
+        self.setTabOrder(
+            self.login_identifier,
+            self.login_password
+        )
+
+        self.setTabOrder(
+            self.login_password,
+            forgot
+        )
+
+        self.setTabOrder(
+            forgot,
+            self.login_btn
+        )
 
     def _style_line_edit(self, le: QLineEdit):
         le.setMinimumHeight(self.s(44))

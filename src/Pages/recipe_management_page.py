@@ -12,6 +12,17 @@ from PyQt5.QtWidgets import (  # type: ignore
     QTableWidget, QTableWidgetItem, QHeaderView, QSizePolicy
 )
 
+from PyQt5.QtWidgets import QGridLayout
+
+from src.UI.responsive_ui import scroll_container
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    WheelSafeComboBox,
+    ScopedWheelGuard,
+)
+
 from src.COMMON.recipe_service import RecipeService
 
 
@@ -296,19 +307,33 @@ class RecipeManagementPage(QWidget):
         sku_lbl.setObjectName("SectionTitle")
         select_l.addWidget(sku_lbl)
 
-        self.sku_combo = QComboBox()
-        self.sku_combo.setMinimumWidth(240)
+        self.sku_combo = WheelSafeComboBox()
+        self.sku_combo.setMinimumWidth(120)
+        self.sku_combo.setMinimumContentsLength(12)
+        self.sku_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.sku_combo.currentTextChanged.connect(
+            self.sku_combo.setToolTip
+        )
         self.sku_combo.currentIndexChanged.connect(self._on_sku_changed)
-        select_l.addWidget(self.sku_combo)
+        select_l.addWidget(self.sku_combo, 2)
 
         ver_lbl = QLabel("Version")
         ver_lbl.setObjectName("SectionTitle")
         select_l.addWidget(ver_lbl)
 
-        self.version_combo = QComboBox()
-        self.version_combo.setMinimumWidth(180)
+        self.version_combo = WheelSafeComboBox()
+        self.version_combo.setMinimumWidth(110)
+        self.version_combo.setMinimumContentsLength(10)
+        self.version_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.version_combo.currentTextChanged.connect(
+            self.version_combo.setToolTip
+        )
         self.version_combo.currentIndexChanged.connect(self._on_version_changed)
-        select_l.addWidget(self.version_combo)
+        select_l.addWidget(self.version_combo, 1)
 
         refresh_btn = self._secondary_btn("Refresh")
         refresh_btn.clicked.connect(self.refresh_recipes)
@@ -345,11 +370,28 @@ class RecipeManagementPage(QWidget):
             "Type",
             "Captured / Updated At",
         ])
-        self.axis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.axis_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.Interactive
+        )
+        self.axis_table.horizontalHeader().setStretchLastSection(
+            False
+        )
+
+        for column, width in enumerate([
+            110, 180, 220, 90, 120,
+            75, 75, 90, 190
+        ]):
+            self.axis_table.setColumnWidth(
+                column, width
+            )
+
+        self.axis_table.setHorizontalScrollMode(
+            QTableWidget.ScrollPerPixel
+        )
         self.axis_table.setAlternatingRowColors(True)
         self.axis_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.axis_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.axis_table.setMinimumHeight(260)
+        self.axis_table.setMinimumHeight(200)
         main_l.addWidget(self.axis_table)
 
         # =====================================================
@@ -361,14 +403,14 @@ class RecipeManagementPage(QWidget):
 
         self.raw_json = QTextEdit()
         self.raw_json.setReadOnly(True)
-        self.raw_json.setMinimumHeight(190)
+        self.raw_json.setMinimumHeight(140)
         self.raw_json.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         main_l.addWidget(self.raw_json, 1)
 
         # =====================================================
         # BUTTON ROW
         # =====================================================
-        btn_row = QHBoxLayout()
+        btn_row = QGridLayout()
         btn_row.setSpacing(10)
 
         self.edit_values_btn = self._secondary_btn("Edit Values")
@@ -391,16 +433,54 @@ class RecipeManagementPage(QWidget):
         close_btn = self._secondary_btn("Back")
         close_btn.clicked.connect(self.close_page)
 
-        btn_row.addWidget(self.edit_values_btn)
-        btn_row.addWidget(self.save_version_btn)
-        btn_row.addWidget(self.cancel_edit_btn)
-        btn_row.addWidget(mark_test_active_btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.load_plc_btn)
-        btn_row.addWidget(close_btn)
+        action_buttons = [
+            self.edit_values_btn,
+            self.save_version_btn,
+            self.cancel_edit_btn,
+            mark_test_active_btn,
+            self.load_plc_btn,
+            close_btn,
+        ]
+
+        reflow_grid(
+            btn_row,
+            action_buttons,
+            2
+        )
 
         main_l.addLayout(btn_row)
-        root.addWidget(main_card)
+        self._recipe_scroll = scroll_container(
+            main_card,
+            "RecipeManagementScroll"
+        )
+
+        root.addWidget(self._recipe_scroll, 1)
+
+        def responsive_recipe(width):
+
+            set_stacked(
+                select_l,
+                width < 760
+            )
+
+            columns = (
+                6 if width >= 1250 else
+                3 if width >= 760 else
+                2 if width >= 480 else 1
+            )
+
+            reflow_grid(
+                btn_row,
+                action_buttons,
+                columns
+            )
+
+        bind_width(
+            self._recipe_scroll.viewport(),
+            responsive_recipe
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
 
     # =========================================================
     # DATA LOADING

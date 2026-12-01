@@ -492,8 +492,12 @@ class ImageViewer(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumSize(900, 620)
-        self.resize(1120, 760)
+        self.setMinimumSize(560, 300)
+        available = self.screen().availableGeometry()
+        self.resize(
+            min(1120, available.width() - 40),
+            min(760, available.height() - 60)
+        )
         self.setStyleSheet("QDialog { background:#F3F5F9; }")
 
         self.scale_factor = 1.0

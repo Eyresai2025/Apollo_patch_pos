@@ -8,6 +8,24 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    WheelSafeComboBox,
+    FitPixmapLabel,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2d_ui import (
+    field,
+    configure_combo,
+)
+
+
 from typing import Any, Dict, Optional
 
 from PyQt5.QtCore import QThread, pyqtSignal, Qt
@@ -91,7 +109,16 @@ class LabCameraModeTab(QWidget):
         self.page_scroll.setObjectName("LabPageScroll")
         self.page_scroll.setWidgetResizable(True)
         self.page_scroll.setFrameShape(QFrame.NoFrame)
-        self.page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.page_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded
+        )
+
+        self.page_scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
+
+        self.page_scroll.setMinimumSize(0, 0)
         self.page_scroll.setStyleSheet("QScrollArea#LabPageScroll {background:#F5F3F9; border:none;}")
         page_body = QWidget()
         page_body.setObjectName("LabPageBody")
@@ -111,6 +138,8 @@ class LabCameraModeTab(QWidget):
         title.setStyleSheet("font:800 15px 'Segoe UI'; color:white; border:none; background:transparent;")
         badge = QLabel("SOFTWARE TRIGGER · PLC DISABLED")
         badge.setStyleSheet("font:900 11px 'Segoe UI'; color:#FFDD57; border:none; background:transparent;")
+        title.setWordWrap(True)
+        badge.setWordWrap(True)
         h.addWidget(title)
         h.addStretch()
         h.addWidget(badge)
@@ -139,11 +168,25 @@ class LabCameraModeTab(QWidget):
             ("Output Root", self.output_value),
             ("Status", self.status_value),
         ]
-        for idx, (name, widget) in enumerate(rows):
-            row = idx // 2
-            col = (idx % 2) * 2
-            grid.addWidget(_small_label(name), row, col)
-            grid.addWidget(widget, row, col + 1)
+        info_fields = []
+
+        for name, widget in rows:
+
+            widget.setWordWrap(True)
+
+            group = QWidget()
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 0)
+            group_layout.setSpacing(4)
+
+            group_layout.addWidget(
+                _small_label(name)
+            )
+            group_layout.addWidget(widget)
+
+            info_fields.append(group)
+
+        reflow_grid(grid, info_fields, 1)
         root.addWidget(info)
 
         # Separate, named controls keep the Apollo theme from accidentally
@@ -164,6 +207,7 @@ class LabCameraModeTab(QWidget):
         )
         settings_header.addWidget(settings_title)
         settings_header.addSpacing(12)
+        settings_hint.setWordWrap(True)
         settings_header.addWidget(settings_hint)
         settings_header.addStretch()
         settings_layout.addLayout(settings_header)
@@ -200,7 +244,8 @@ class LabCameraModeTab(QWidget):
         method_col = QVBoxLayout()
         method_col.setSpacing(7)
         method_col.addWidget(_small_label("Inference Method"))
-        self.method_combo = QComboBox()
+        self.method_combo = WheelSafeComboBox()
+        configure_combo(self.method_combo)
         self.method_combo.setObjectName("LabInferenceMethod")
         self.method_combo.addItem('PatchCore V1', 'patchcore')
         self.method_combo.addItem('DINOv2 V10', 'dinov2')
@@ -217,7 +262,8 @@ class LabCameraModeTab(QWidget):
         source_col = QVBoxLayout()
         source_col.setSpacing(7)
         source_col.addWidget(_small_label("Capture Source"))
-        self.source_combo = QComboBox()
+        self.source_combo = WheelSafeComboBox()
+        configure_combo(self.source_combo)
         self.source_combo.setObjectName("LabCaptureSource")
         self.source_combo.addItem('Capture cameras now', 'camera')
         self.source_combo.addItem('Reuse saved LabCapture', 'existing')
@@ -239,6 +285,7 @@ class LabCameraModeTab(QWidget):
         cam_heading.addStretch()
         cam_note = QLabel("Saved separately from production settings")
         cam_note.setStyleSheet("font:500 11px 'Segoe UI'; color:#667085; background:transparent; border:none;")
+        cam_note.setWordWrap(True)
         cam_heading.addWidget(cam_note)
         cam_layout.addLayout(cam_heading)
 
@@ -254,7 +301,12 @@ class LabCameraModeTab(QWidget):
         cam_scroll = QScrollArea()
         cam_scroll.setObjectName("LabCameraTableScroll")
         cam_scroll.setWidgetResizable(True)
-        cam_scroll.setFixedHeight(252)
+        cam_scroll.setMinimumHeight(252)
+
+        cam_scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Preferred
+        )
         cam_scroll.setFrameShape(QFrame.NoFrame)
         cam_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         cam_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -297,7 +349,7 @@ class LabCameraModeTab(QWidget):
                 widget.setStyleSheet("QLineEdit {background:#FFFFFF; color:#1D2939; border:1px solid #D9D4E2; border-radius:6px; padding:0 7px; font:500 11px 'Segoe UI';} QLineEdit:focus {border:2px solid #8A3CBD;}")
                 cam_grid.addWidget(widget, row, col)
                 controls[field] = widget
-            pixel = QComboBox()
+            pixel = WheelSafeComboBox()
             pixel.addItems(["Mono8", "Mono16"])
             pixel.setMinimumWidth(112)
             pixel.setFixedHeight(30)
@@ -328,7 +380,8 @@ class LabCameraModeTab(QWidget):
         camera_buttons.addWidget(self.save_camera_btn)
         note = QLabel("These values apply only to Lab Camera capture")
         note.setStyleSheet("font:500 11px 'Segoe UI';color:#667085;border:none;background:transparent;")
-        camera_buttons.addWidget(note)
+        note.setWordWrap(True)
+        camera_buttons.addWidget(note, 1)
         camera_buttons.addStretch()
         cam_layout.addLayout(camera_buttons)
         root.addWidget(camera_card)
@@ -387,13 +440,14 @@ class LabCameraModeTab(QWidget):
         log_caption.setStyleSheet("font:500 11px 'Segoe UI';color:#7B7190;border:none;background:transparent;")
         log_header.addWidget(log_title)
         log_header.addSpacing(12)
+        log_caption.setWordWrap(True)
         log_header.addWidget(log_caption)
         log_header.addStretch()
         log_layout.addLayout(log_header)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setFixedHeight(185)
+        self.log_box.setMinimumHeight(150)
         self.log_box.setStyleSheet("""
             QPlainTextEdit {
                 background:#0F172A;
@@ -443,6 +497,34 @@ class LabCameraModeTab(QWidget):
         btn_row.addWidget(self.open_output_btn)
         btn_row.addStretch()
         root.addLayout(btn_row)
+
+        self._phase2f_info_grid = grid
+        self._phase2f_info_fields = info_fields
+
+        def responsive_lab(width):
+
+            reflow_grid(
+                grid,
+                info_fields,
+                3 if width >= 1200 else
+                2 if width >= 650 else 1
+            )
+
+            set_stacked(h, width < 650)
+            set_stacked(settings_header, width < 650)
+            set_stacked(selector_row, width < 700)
+            set_stacked(cam_heading, width < 650)
+            set_stacked(camera_buttons, width < 650)
+            set_stacked(browse_row, width < 500)
+            set_stacked(log_header, width < 650)
+            set_stacked(btn_row, width < 800)
+
+        bind_width(
+            self.page_scroll.viewport(),
+            responsive_lab
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
 
 
     def _update_capture_controls(self):

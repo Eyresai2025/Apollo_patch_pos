@@ -135,6 +135,10 @@ from src.UI.responsive_ui import (
     ActivePageStack, ElidedFooterLabel, ResponsiveHeader,
     scroll_container, scrollable_page_stack,
 )
+from PyQt5.QtWidgets import QGridLayout
+from src.UI.phase2a_ui import (
+    FitPixmapLabel, bind_width, set_stacked, reflow_grid
+)
 from src.UI.gui_helpers import (
     get_available_sku_names,
     ThreadManager,
@@ -3565,7 +3569,8 @@ class MainWindow(QMainWindow):
                 padding: 8px 10px;
             }
         """)
-        self.selected_sku_value_label.setFixedHeight(max(self.s(32), 30))
+        self.selected_sku_value_label.setMinimumHeight(30)
+        self.selected_sku_value_label.setWordWrap(True)
         self.selected_sku_value_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         sku_layout.addWidget(self.selected_sku_value_label)
         info_layout.addWidget(sku_card)
@@ -3582,7 +3587,8 @@ class MainWindow(QMainWindow):
                 padding: 8px 10px;
             }
         """)
-        self.selected_tyre_value_label.setFixedHeight(max(self.s(32), 30))
+        self.selected_tyre_value_label.setMinimumHeight(30)
+        self.selected_tyre_value_label.setWordWrap(True)
         self.selected_tyre_value_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         tyre_layout.addWidget(self.selected_tyre_value_label)
         info_layout.addWidget(tyre_card)
@@ -3610,7 +3616,7 @@ class MainWindow(QMainWindow):
         
         self.images_row = QFrame()
         self.images_row.setStyleSheet("background: transparent;")
-        self.images_layout = QHBoxLayout(self.images_row)
+        self.images_layout = QGridLayout(self.images_row)
         self.images_layout.setContentsMargins(0, 0, 0, 0)
         self.images_layout.setSpacing(self.s(8))
         
@@ -3623,12 +3629,13 @@ class MainWindow(QMainWindow):
         }
         
         self.image_labels_dict = {}
+        image_cards = []
         
         for index, (side_key, title_text) in enumerate(self.side_order):
             card = QFrame()
             card.setObjectName("ImageCard")
-            card.setMinimumWidth(self.s(150))
-            card.setMinimumHeight(self.s(400))
+            card.setMinimumWidth(110)
+            card.setMinimumHeight(180)
             card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             card.setStyleSheet("QFrame#ImageCard { background:#FFFFFF; border:1px solid #E4E8EF; border-radius:10px; }")
             card_layout = QVBoxLayout(card)
@@ -3640,20 +3647,21 @@ class MainWindow(QMainWindow):
             title_label.setAlignment(Qt.AlignCenter)
             card_layout.addWidget(title_label)
             
-            img_label = QLabel()
+            img_label = FitPixmapLabel()
             img_label.setAlignment(Qt.AlignCenter)
-            img_label.setMinimumHeight(self.s(360))
+            img_label.setMinimumHeight(145)
             img_label.setStyleSheet("QLabel { background: #FBFCFE; color: #94A3B8; border: 1px solid #EEF1F5; border-radius: 9px; font: 600 12px 'Segoe UI'; }")
             img_label.setText("No image")
             img_label.setCursor(Qt.PointingHandCursor)
             card_layout.addWidget(img_label, 1)
             
-            self.images_layout.addWidget(card)
+            image_cards.append(card)
+            self.images_layout.addWidget(card, 0, index)
             self.image_labels_dict[index] = img_label
             self.image_labels_by_side[side_key] = img_label
             self.current_panel_image_paths[side_key] = None
         
-        center_layout.addWidget(self.images_row)
+        center_layout.addWidget(self.images_row, 1)
         # ------------------------------------------------------------------
         # LIVE INSPECTION PROGRESS BELOW IMAGE PANELS
         # ------------------------------------------------------------------
@@ -3667,7 +3675,7 @@ class MainWindow(QMainWindow):
         # ------------------------------------------------------------------
         right_panel = QFrame()
         right_panel.setObjectName("RightRail")
-        right_panel.setFixedWidth(max(self.s(300), 292))
+        right_panel.setMinimumWidth(0)
         right_panel.setStyleSheet("QFrame#RightRail { background: transparent; border: none; }")
 
         right_layout = QVBoxLayout(right_panel)
@@ -3875,6 +3883,46 @@ class MainWindow(QMainWindow):
         
         self.content_scroll = scrollable_page_stack(self.content_stack)
         main_layout.addWidget(self.content_scroll, 4)
+
+        def responsive_live(width):
+            compact = width < 1280
+            set_stacked(content_layout, compact)
+
+            if compact:
+                right_panel.setMinimumWidth(0)
+                right_panel.setMaximumWidth(16777215)
+                image_width = width
+            else:
+                right_panel.setFixedWidth(300)
+                image_width = width - 320
+
+            columns = (
+                5 if image_width >= 1100 else
+                3 if image_width >= 780 else
+                2 if image_width >= 450 else 1
+            )
+
+            reflow_grid(
+                self.images_layout,
+                image_cards,
+                columns,
+                equal_rows=True
+            )
+
+            set_stacked(info_layout, image_width < 650)
+
+            progress_row = getattr(
+                self.live_progress_widget,
+                "_apollo_progress_row", None
+            )
+
+            if progress_row is not None:
+                set_stacked(progress_row, image_width < 650)
+
+        bind_width(
+            self.content_scroll.viewport(),
+            responsive_live
+        )
     
     def darken_color(self, color):
         if color.startswith('#'):
@@ -4608,7 +4656,7 @@ class ApolloApplicationController:
         try:
             if app_config.security.enabled:
                 login_window = LoginWindow(
-                    media_path=MEDIA_PATH,
+                    media_path=RESOURCE_MEDIA_PATH,
                     service=self.security_service,
                 )
                 result = login_window.exec_()

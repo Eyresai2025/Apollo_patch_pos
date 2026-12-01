@@ -32,6 +32,23 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from PyQt5.QtWidgets import QGridLayout, QSizePolicy
+
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    WheelSafeComboBox,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2d_ui import (
+    field,
+    configure_table,
+)
+
 from src.COMMON.alarm_repository import json_safe
 from src.COMMON.security import Permission, SessionContext
 from src.COMMON.structured_logging import get_logger
@@ -202,7 +219,14 @@ class ApolloNoteDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.resize(560, 310)
+        available = self.screen().availableGeometry()
+
+        self.setMinimumSize(300, 240)
+
+        self.resize(
+            min(560, max(300, available.width() - 40)),
+            min(310, max(240, available.height() - 80))
+        )
         self.setStyleSheet(APOLLO_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
@@ -211,6 +235,7 @@ class ApolloNoteDialog(QDialog):
 
         title_label = QLabel(title)
         title_label.setStyleSheet("font:800 15px 'Segoe UI'; color:#5B168B;")
+        title_label.setWordWrap(True)
         root.addWidget(title_label)
 
         prompt_label = QLabel(prompt)
@@ -283,7 +308,13 @@ class AlarmCenterPage(QWidget):
     # UI
     # ------------------------------------------------------------------
     def _build_ui(self):
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        content = QWidget()
+
+        root = QVBoxLayout(content)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(9)
 
@@ -295,6 +326,8 @@ class AlarmCenterPage(QWidget):
             "Active component alarms, automatic recovery, acknowledgement and traceable event history"
         )
         subtitle.setObjectName("alarmSubtitle")
+        title.setWordWrap(True)
+        subtitle.setWordWrap(True)
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header.addLayout(title_box)
@@ -308,7 +341,8 @@ class AlarmCenterPage(QWidget):
         root.addLayout(header)
 
         self.summary_labels: Dict[str, QLabel] = {}
-        summary_row = QHBoxLayout()
+        summary_row = QGridLayout()
+        summary_cards = []
         for key, title_text in (
             ("open", "Open"),
             ("critical", "Critical"),
@@ -325,15 +359,25 @@ class AlarmCenterPage(QWidget):
             label.setObjectName("alarmCardTitle")
             value = QLabel("0")
             value.setObjectName("alarmCardValue")
+            label.setWordWrap(True)
+            value.setWordWrap(True)
+
             layout.addWidget(label)
             layout.addWidget(value)
             self.summary_labels[key] = value
-            summary_row.addWidget(card, 1)
+            summary_cards.append(card)
+
+        reflow_grid(
+            summary_row,
+            summary_cards,
+            1
+        )
+
         root.addLayout(summary_row)
 
         filter_panel = QFrame()
         filter_panel.setObjectName("alarmPanel")
-        filters = QHBoxLayout(filter_panel)
+        filters = QGridLayout(filter_panel)
         filters.setContentsMargins(10, 8, 10, 8)
         filters.setSpacing(7)
 
@@ -341,34 +385,55 @@ class AlarmCenterPage(QWidget):
         self.search_edit.setPlaceholderText("Search code, message, cycle, tyre or SKU")
         self.search_edit.setToolTip("Search alarm code, title, message, cycle ID, tyre ID or SKU name.")
         self.search_edit.returnPressed.connect(lambda: self.refresh_alarms(reset_page=True))
-        filters.addWidget(self.search_edit, 3)
 
-        self.state_combo = QComboBox()
+        self.state_combo = WheelSafeComboBox()
+        self.state_combo.setMinimumContentsLength(12)
+        self.state_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
         self.state_combo.addItems(["Open", "All", "Active", "Acknowledged", "Recovered"])
         self.state_combo.setToolTip("Filter alarms by current lifecycle state.")
-        filters.addWidget(self.state_combo, 1)
 
-        self.severity_combo = QComboBox()
+        self.severity_combo = WheelSafeComboBox()
+        self.severity_combo.setMinimumContentsLength(12)
+        self.severity_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
         self.severity_combo.addItems(["All severities", "Critical", "High", "Warning", "Info"])
         self.severity_combo.setToolTip("Filter alarms by severity level.")
-        filters.addWidget(self.severity_combo, 1)
 
-        self.component_combo = QComboBox()
+        self.component_combo = WheelSafeComboBox()
+        self.component_combo.setMinimumContentsLength(12)
+        self.component_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
         self.component_combo.addItem("All components")
         self.component_combo.setToolTip("Filter alarms by the originating Apollo component.")
-        filters.addWidget(self.component_combo, 1)
 
         apply_btn = QPushButton("Apply")
         apply_btn.setObjectName("alarmPrimary")
         apply_btn.setToolTip("Apply the current search and filter selections.")
         apply_btn.clicked.connect(lambda: self.refresh_alarms(reset_page=True))
-        filters.addWidget(apply_btn)
 
         clear_btn = QPushButton("Clear")
         clear_btn.setObjectName("alarmSecondary")
         clear_btn.setToolTip("Clear all filters and return to the default Open alarms view.")
         clear_btn.clicked.connect(self.clear_filters)
-        filters.addWidget(clear_btn)
+        filter_widgets = [
+            field("Search", self.search_edit),
+            field("Alarm State", self.state_combo),
+            field("Severity", self.severity_combo),
+            field("Component", self.component_combo),
+            apply_btn,
+            clear_btn,
+        ]
+
+        reflow_grid(
+            filters,
+            filter_widgets,
+            1
+        )
+
         root.addWidget(filter_panel)
 
         splitter = QSplitter(Qt.Vertical)
@@ -399,8 +464,24 @@ class AlarmCenterPage(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        configure_table(
+            self.table,
+            [
+                155,   # Opened
+                95,    # Severity
+                115,   # State
+                130,   # Component
+                115,   # Code
+                320,   # Message
+                130,   # Cycle
+                75,    # Count
+                150,   # Acknowledged by
+                155,   # Recovered
+            ]
+        )
+
+        self.table.setMinimumHeight(190)
+        self.table.setWordWrap(True)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         table_layout.addWidget(self.table, 1)
 
@@ -429,11 +510,11 @@ class AlarmCenterPage(QWidget):
         detail_layout.setContentsMargins(10, 8, 10, 8)
         detail_layout.setSpacing(6)
 
-        detail_actions = QHBoxLayout()
+        detail_actions = QGridLayout()
         detail_title = QLabel("Selected alarm details")
         detail_title.setStyleSheet("font: 800 12px 'Segoe UI'; color:#172033;")
-        detail_actions.addWidget(detail_title)
-        detail_actions.addStretch()
+        detail_title.setWordWrap(True)
+        detail_layout.addWidget(detail_title)
 
         self.ack_btn = QPushButton("Acknowledge")
         self.ack_btn.setObjectName("alarmPrimary")
@@ -441,7 +522,7 @@ class AlarmCenterPage(QWidget):
         self.ack_btn.setEnabled(False)
         self.ack_btn.setVisible(self.can_acknowledge)
         self.ack_btn.clicked.connect(self.acknowledge_selected)
-        detail_actions.addWidget(self.ack_btn)
+        self.ack_btn.setParent(detail_panel)
 
         self.clear_alarm_btn = QPushButton("Manual Clear")
         self.clear_alarm_btn.setObjectName("alarmDanger")
@@ -449,28 +530,53 @@ class AlarmCenterPage(QWidget):
         self.clear_alarm_btn.setEnabled(False)
         self.clear_alarm_btn.setVisible(self.can_clear)
         self.clear_alarm_btn.clicked.connect(self.manual_clear_selected)
-        detail_actions.addWidget(self.clear_alarm_btn)
+        self.clear_alarm_btn.setParent(detail_panel)
 
         csv_btn = QPushButton("CSV")
         csv_btn.setObjectName("alarmSecondary")
         csv_btn.setToolTip("Export the currently displayed alarm records to a CSV file.")
         csv_btn.setVisible(self.can_export)
         csv_btn.clicked.connect(self.export_csv)
-        detail_actions.addWidget(csv_btn)
+        csv_btn.setParent(detail_panel)
 
         json_btn = QPushButton("JSON")
         json_btn.setObjectName("alarmSecondary")
         json_btn.setToolTip("Export the currently displayed alarm records to a JSON file.")
         json_btn.setVisible(self.can_export)
         json_btn.clicked.connect(self.export_json)
-        detail_actions.addWidget(json_btn)
+        json_btn.setParent(detail_panel)
 
         pdf_btn = QPushButton("PDF")
         pdf_btn.setObjectName("alarmSecondary")
         pdf_btn.setToolTip("Export the currently displayed alarm records to a PDF report.")
         pdf_btn.setVisible(self.can_export)
         pdf_btn.clicked.connect(self.export_pdf)
-        detail_actions.addWidget(pdf_btn)
+        pdf_btn.setParent(detail_panel)
+
+        action_specs = [
+            (self.ack_btn, self.can_acknowledge),
+            (self.clear_alarm_btn, self.can_clear),
+            (csv_btn, self.can_export),
+            (json_btn, self.can_export),
+            (pdf_btn, self.can_export),
+        ]
+
+        action_buttons = [
+            button
+            for button, permitted in action_specs
+            if permitted
+        ]
+
+        if action_buttons:
+            reflow_grid(
+                detail_actions,
+                action_buttons,
+                1
+            )
+
+        # Explicitly preserve original permission visibility.
+        for button, permitted in action_specs:
+            button.setVisible(permitted)
 
         detail_layout.addLayout(detail_actions)
         self.details = QTextBrowser()
@@ -479,7 +585,89 @@ class AlarmCenterPage(QWidget):
         detail_layout.addWidget(self.details, 1)
         splitter.addWidget(detail_panel)
         splitter.setSizes([430, 240])
+        self.records_label.setWordWrap(True)
+        self.page_label.setWordWrap(True)
+
+        self.details.setMinimumHeight(160)
+
+        splitter.setChildrenCollapsible(False)
+        splitter.setMinimumHeight(560)
+
         root.addWidget(splitter, 1)
+
+        self._phase2f_alarm_scroll = scroll_container(
+            content,
+            "AlarmCenterScroll"
+        )
+
+        outer.addWidget(
+            self._phase2f_alarm_scroll,
+            1
+        )
+
+        self._phase2f_summary_grid = summary_row
+        self._phase2f_summary_cards = summary_cards
+        self._phase2f_filter_grid = filters
+        self._phase2f_filter_widgets = filter_widgets
+        self._phase2f_action_grid = detail_actions
+
+        def responsive_alarm(width):
+
+            summary_cols = (
+                6 if width >= 1400 else
+                3 if width >= 760 else
+                2 if width >= 440 else 1
+            )
+
+            filter_cols = (
+                6 if width >= 1500 else
+                3 if width >= 850 else
+                2 if width >= 520 else 1
+            )
+
+            reflow_grid(
+                summary_row,
+                summary_cards,
+                summary_cols
+            )
+
+            reflow_grid(
+                filters,
+                filter_widgets,
+                filter_cols
+            )
+
+            set_stacked(header, width < 500)
+            set_stacked(page_row, width < 440)
+
+        def responsive_actions(width):
+
+            if not action_buttons:
+                return
+
+            columns = (
+                5 if width >= 900 else
+                3 if width >= 650 else
+                2 if width >= 380 else 1
+            )
+
+            reflow_grid(
+                detail_actions,
+                action_buttons,
+                min(columns, len(action_buttons))
+            )
+
+        bind_width(
+            self._phase2f_alarm_scroll.viewport(),
+            responsive_alarm
+        )
+
+        bind_width(
+            detail_panel,
+            responsive_actions
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
         self._apply_missing_button_tooltips()
 
     def _apply_missing_button_tooltips(self):

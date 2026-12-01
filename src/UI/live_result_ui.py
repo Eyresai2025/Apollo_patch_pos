@@ -44,6 +44,7 @@ def _make_row(main_window, title, default="-"):
     layout.addStretch()
 
     value_lbl = QLabel(default)
+    value_lbl.setWordWrap(True)
     value_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
     value_lbl.setStyleSheet("font: bold 10px 'Segoe UI'; color:#333;")
     layout.addWidget(value_lbl)

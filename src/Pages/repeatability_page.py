@@ -18,6 +18,19 @@ from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QF
     QSizePolicy, QAbstractItemView, QTabWidget, QFrame)
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtCore import QUrl
+from PyQt5.QtWidgets import QGridLayout
+
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+)
+
+from src.UI.phase2d_ui import (
+    configure_combo,
+    configure_tabs,
+)
 
 ROOT = Path(__file__).resolve().parents[1] / 'models' / 'laser_measurement'
 
@@ -202,7 +215,19 @@ class RepeatabilityPage(QWidget):
             start=e.text().strip() or str(self.raw_dir or self.media_path)
             result=QFileDialog.getExistingDirectory(self,label,start) if folder else QFileDialog.getOpenFileName(self,label,start,filter)[0]
             if result: e.setText(result)
-        b=self._button('Browse',browse); l.addWidget(e,1); l.addWidget(b); form.addRow(w)
+        b = self._button('Browse', browse)
+
+        l.addWidget(e, 1)
+        l.addWidget(b)
+
+        form.addRow(w)
+
+        bind_width(
+            w,
+            lambda width: set_stacked(
+                l, width < 230
+            )
+        )
         return e,w
 
     def _double(self,form,label,val,lo,hi,dec=2):
@@ -308,35 +333,133 @@ class RepeatabilityPage(QWidget):
         viewer_card=QFrame(); viewer_card.setObjectName('LaserCard'); vl=QVBoxLayout(viewer_card); vl.setContentsMargins(10,9,10,9); vl.setSpacing(7)
         heading=QLabel('Image workspace'); heading.setObjectName('LaserSection'); vl.addWidget(heading)
         self.viewer=NativeViewer(); self.viewer.setMinimumHeight(145)
-        controls=QHBoxLayout(); self.draw=QCheckBox('Draw polygon'); self.draw.toggled.connect(self.viewer.set_drawing)
-        controls.addWidget(self.draw); controls.addStretch(1); controls.addWidget(self._button('Fit width',self.viewer.fit_width)); controls.addWidget(self._button('+',lambda:self.viewer.zoom(1.25))); controls.addWidget(self._button('−',lambda:self.viewer.zoom(.8)))
+        controls = QGridLayout()
+
+        self.draw = QCheckBox('Draw polygon')
+        self.draw.toggled.connect(
+            self.viewer.set_drawing
+        )
+        viewer_buttons = [
+            self.draw,
+            self._button(
+                'Fit width',
+                self.viewer.fit_width
+            ),
+            self._button(
+                '+',
+                lambda: self.viewer.zoom(1.25)
+            ),
+            self._button(
+                '−',
+                lambda: self.viewer.zoom(.8)
+            ),
+        ]
+
+        reflow_grid(
+            controls,
+            viewer_buttons,
+            2
+        )
         vl.addLayout(controls); vl.addWidget(self.viewer,1)
-        self.poly_controls=QWidget(); poly=QHBoxLayout(self.poly_controls); poly.setContentsMargins(0,0,0,0); poly.setSpacing(6)
+        self.poly_controls=QWidget(); poly=QGridLayout(self.poly_controls); poly.setContentsMargins(0,0,0,0); poly.setSpacing(6)
         self.undo_btn=self._button('Undo',self.viewer.undo); self.clear_btn=self._button('Clear',self.viewer.clear_polygon); self.save_btn=self._button('Save polygon',self._save_polygon,True)
-        for b in (self.undo_btn,self.clear_btn,self.save_btn): poly.addWidget(b)
+        polygon_buttons = [
+            self.undo_btn,
+            self.clear_btn,
+            self.save_btn,
+        ]
+
+        reflow_grid(poly, polygon_buttons, 2)
+
+        def responsive_viewer(width):
+
+            reflow_grid(
+                controls,
+                viewer_buttons,
+                4 if width >= 480 else
+                2 if width >= 260 else 1
+            )
+
+            reflow_grid(
+                poly,
+                polygon_buttons,
+                3 if width >= 380 else
+                2 if width >= 260 else 1
+            )
+
+        bind_width(
+            viewer_card,
+            responsive_viewer
+        )
         vl.addWidget(self.poly_controls)
         self.hint=QLabel('Fit width or use Ctrl + wheel to zoom.'); self.hint.setObjectName('LaserSubtitle'); self.hint.setWordWrap(True); vl.addWidget(self.hint)
         results_card=QFrame(); results_card.setObjectName('LaserCard'); rl=QVBoxLayout(results_card); rl.setContentsMargins(10,9,10,9); rl.setSpacing(7)
         heading=QLabel('Measurement results'); heading.setObjectName('LaserSection'); rl.addWidget(heading)
         self.result_overview=QLabel('No measurements yet'); self.result_overview.setObjectName('LaserSubtitle'); self.result_overview.setWordWrap(True); rl.addWidget(self.result_overview)
-        self.tabs=QTabWidget(); self.tabs.setMinimumHeight(145); self.tabs.setUsesScrollButtons(False); self.tabs.setDocumentMode(False); self.tabs.tabBar().setExpanding(False); self.tabs.tabBar().setElideMode(Qt.ElideNone); self.tabs.currentChanged.connect(lambda _: QTimer.singleShot(0,self._scale_preview) if hasattr(self,'preview_pixmap') else None)
+        self.tabs=QTabWidget(); self.tabs.setMinimumHeight(145); configure_tabs(self.tabs); self.tabs.setDocumentMode(False); self.tabs.tabBar().setExpanding(False); self.tabs.tabBar().setElideMode(Qt.ElideNone); self.tabs.currentChanged.connect(lambda _: QTimer.singleShot(0,self._scale_preview) if hasattr(self,'preview_pixmap') else None)
         self.table=QTableWidget(0,7); self.table.setHorizontalHeaderLabels(['Defect','Source','Width (mm)','Length (mm)','Depth (mm)','Quality','Status']); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive); self.table.horizontalHeader().setStretchLastSection(True); self.table.horizontalHeader().setMinimumHeight(34); self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel); self.table.setEditTriggers(QAbstractItemView.NoEditTriggers); self.table.setSelectionBehavior(QAbstractItemView.SelectRows); self.table.setAlternatingRowColors(True); self.table.setShowGrid(False); self.table.verticalHeader().hide(); self.table.verticalHeader().setDefaultSectionSize(30)
         for i,width in enumerate([84,98,114,118,112,138,230]): self.table.setColumnWidth(i,width)
         self.table.cellDoubleClicked.connect(self._open_result); self.table.currentCellChanged.connect(self._select_result); self.tabs.addTab(self.table,'Results')
         preview=QWidget(); preview.setObjectName('LaserDefectPanel'); pl=QVBoxLayout(preview); pl.setContentsMargins(7,7,7,7); self.preview_kind=ScrollSafeComboBox(); self.preview_kind.addItems(['Full defect crop','Defect zoom','Subpixel edge overlay','Depth map','YOLO overlay']); self.preview_kind.currentIndexChanged.connect(self._update_preview); pl.addWidget(self.preview_kind)
         self.preview_label=QLabel('Select a measured defect in Results.'); self.preview_label.setObjectName('LaserPreview'); self.preview_label.setAlignment(Qt.AlignCenter); self.preview_label.setWordWrap(True); self.preview_label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored); pl.addWidget(self.preview_label,1); self.preview_pixmap=QPixmap(); self.tabs.addTab(preview,'Defect views')
         self.log=QPlainTextEdit(); self.log.setReadOnly(True); self.log.setPlaceholderText('Processing messages will appear here when a run starts.'); self.log.document().setMaximumBlockCount(5000); self.tabs.addTab(self.log,'Processing log')
-        rl.addWidget(self.tabs,1)
+        configure_combo(self.preview_kind)
+        configure_combo(self.mode)
+        configure_combo(self.radius_mode)
+        configure_combo(self.device)
+
+        self.table.setMinimumWidth(0)
+
+        self.table.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Expanding
+        )
+
+        rl.addWidget(self.tabs, 1)
         self.result_splitter=QSplitter(Qt.Vertical); self.result_splitter.setChildrenCollapsible(False); self.result_splitter.addWidget(viewer_card); self.result_splitter.addWidget(results_card); self.result_splitter.setStretchFactor(0,3); self.result_splitter.setStretchFactor(1,2); wl.addWidget(self.result_splitter,1)
         self.workspace_scroll=self._scroll(workspace); self.splitter.addWidget(self.workspace_scroll); self.splitter.setStretchFactor(0,0); self.splitter.setStretchFactor(1,1)
         action_card=QFrame(); action_card.setObjectName('LaserActionBar'); action_layout=QVBoxLayout(action_card); action_layout.setContentsMargins(12,10,12,10); action_layout.setSpacing(8)
         self.progress=QProgressBar(); self.progress.setRange(0,1); self.progress.setValue(0); self.progress.setFormat('Idle'); self.progress.setFixedHeight(18); action_layout.addWidget(self.progress)
-        r=QHBoxLayout(); r.setSpacing(8); self.start=self._button('Run automatic',self._start,True); self.measure=self._button('Measure polygons',self._measure,True); self.cancel=self._button('Stop',self._cancel)
+        r=QGridLayout(); r.setSpacing(8); self.start=self._button('Run automatic',self._start,True); self.measure=self._button('Measure polygons',self._measure,True); self.cancel=self._button('Stop',self._cancel)
         self.start.setMinimumWidth(180); self.measure.setMinimumWidth(180); self.cancel.setMinimumWidth(110)
         self.start.setMaximumWidth(220); self.measure.setMaximumWidth(220); self.cancel.setMaximumWidth(140)
-        r.addStretch(1); r.addWidget(self.start); r.addWidget(self.measure); r.addWidget(self.cancel); r.addStretch(1)
+        action_buttons = [
+            self.start,
+            self.measure,
+            self.cancel,
+        ]
+
+        reflow_grid(
+            r,
+            action_buttons,
+            1
+        )
         action_layout.addLayout(r); r2=QHBoxLayout(); r2.setSpacing(8); r2.addStretch(1); self.open_btn=self._button('Open outputs',self._open_outputs); self.close_btn=self._button('Close',self.close_page); self.open_btn.setMinimumWidth(130); self.close_btn.setMinimumWidth(100); self.open_btn.setMaximumWidth(160); self.close_btn.setMaximumWidth(120); r2.addWidget(self.open_btn); r2.addWidget(self.close_btn); action_layout.addLayout(r2)
         root.addWidget(action_card)
+
+        self._phase2g_action_grid = r
+        self._phase2g_action_buttons = action_buttons
+
+        def responsive_actions(width):
+
+            reflow_grid(
+                r,
+                action_buttons,
+                3 if width >= 600 else
+                2 if width >= 420 else 1
+            )
+
+            set_stacked(
+                r2,
+                width < 320
+            )
+
+        bind_width(
+            action_card,
+            responsive_actions
+        )
+
+        self._wheel_guard = ScopedWheelGuard(self)
         self._radius_changed(); self._sync(); QTimer.singleShot(0,self._responsive)
 
     def resizeEvent(self,event):

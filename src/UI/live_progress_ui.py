@@ -220,7 +220,7 @@ class ModernAnimatedProgressBar(QProgressBar):
 def _make_progress_card(main_window, title, value="--"):
     card = QFrame()
     card.setMinimumHeight(main_window.s(58))
-    card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     card.setStyleSheet("""
         QFrame {
             background-color: white;
@@ -234,11 +234,13 @@ def _make_progress_card(main_window, title, value="--"):
     lay.setSpacing(2)
 
     title_lbl = QLabel(title)
+    title_lbl.setWordWrap(True)
     title_lbl.setStyleSheet("font: bold 11px 'Segoe UI'; color:#333;")
     title_lbl.setAlignment(Qt.AlignLeft)
     lay.addWidget(title_lbl)
 
     value_lbl = QLabel(value)
+    value_lbl.setWordWrap(True)
     value_lbl.setAlignment(Qt.AlignCenter)
     value_lbl.setStyleSheet("""
         QLabel {
@@ -290,6 +292,7 @@ def create_live_progress_widget(main_window):
     row.addWidget(zone_card)
     row.addWidget(count_card)
     root.addLayout(row)
+    outer._apollo_progress_row = row
 
     main_window.live_progress_bar = ModernAnimatedProgressBar()
     main_window.live_progress_bar.setFormat("0 / 5 images")

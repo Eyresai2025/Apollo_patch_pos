@@ -11,6 +11,10 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import QPixmap, QPainter, QPen, QColor, QKeySequence
 from PyQt5.QtCore import Qt, QObject, QEvent, QPointF, pyqtSignal
 
+from src.UI.phase2a_ui import (
+    FitPixmapLabel, bind_width, set_stacked
+)
+from src.UI.responsive_ui import scroll_container
 from src.device.camera_profile_manager import (
     CameraProfileManager,
     ZONE_NAMES,
@@ -117,7 +121,7 @@ class WheelChangeBlocker(QObject):
         return super().eventFilter(watched, event)
 
 
-class ClickablePreviewLabel(QLabel):
+class ClickablePreviewLabel(FitPixmapLabel):
     """QLabel that opens the large viewer when the image area is clicked."""
 
     clicked = pyqtSignal()
@@ -135,7 +139,7 @@ class CameraPreviewDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Apollo Camera Live Preview")
         self.setModal(False)
-        self.setMinimumSize(900, 650)
+        self.setMinimumSize(500, 300)
         self.setStyleSheet("""
             QDialog { background: #F4F6FA; }
             QLabel#LargePreview {
@@ -186,7 +190,7 @@ class CameraPreviewDialog(QDialog):
         self.image_label = QLabel("No Image")
         self.image_label.setObjectName("LargePreview")
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setMinimumSize(760, 520)
+        self.image_label.setMinimumSize(0, 0)
         self.scroll.setWidget(self.image_label)
         root.addWidget(self.scroll, 1)
 
@@ -599,6 +603,7 @@ class DevicePage(QWidget):
         subtitle.setObjectName("PageSubtitle")
 
         header.addWidget(title)
+        subtitle.setWordWrap(True)
         header.addWidget(subtitle)
         main_layout.addLayout(header)
 
@@ -609,14 +614,23 @@ class DevicePage(QWidget):
         self.camera_tab = QWidget()
         self.camera_tab.setObjectName("DeviceTab")
 
-        self.tabs.addTab(self.camera_tab, "Camera")
+        self.camera_scroll = scroll_container(
+            self.camera_tab, "DeviceCameraScroll"
+        )
+        self.tabs.addTab(self.camera_scroll, "Camera")
         self.build_camera_tab()
 
         self.laser_tab = DeviceLaserTab(
             profile_store=self.sku_profile_store,
             parent=self,
         )
-        self.tabs.addTab(self.laser_tab, "Laser")
+        self.laser_scroll = scroll_container(
+            self.laser_tab, "DeviceLaserScroll"
+        )
+        self.tabs.addTab(self.laser_scroll, "Laser")
+        self.laser_tab.bind_responsive_viewport(
+            self.laser_scroll.viewport()
+        )
 
     def disable_accidental_wheel_changes(self, parent_widget):
         """Closed combos and numeric fields never change while the page scrolls."""
@@ -716,8 +730,16 @@ class DevicePage(QWidget):
         self.camera_table.setHorizontalHeaderLabels([
             "Camera Serial", "Model", "IP", "Connection Status", "Assigned Role", "Enabled"
         ])
-        self.camera_table.horizontalHeader().setStretchLastSection(True)
-        self.camera_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.camera_table.horizontalHeader().setStretchLastSection(False)
+        self.camera_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.Interactive
+        )
+        for col, width in enumerate([130, 120, 120, 145, 150, 85]):
+            self.camera_table.setColumnWidth(col, width)
+
+        self.camera_table.setHorizontalScrollMode(
+            QAbstractItemView.ScrollPerPixel
+        )
         self.camera_table.verticalHeader().setVisible(False)
         self.camera_table.verticalHeader().setDefaultSectionSize(32)
         self.camera_table.setAlternatingRowColors(True)
@@ -736,14 +758,19 @@ class DevicePage(QWidget):
         self.settings_box = self.create_settings_box()
         self.preview_box = self.create_preview_box()
 
-        camera_settings_scroll = self.make_scrollable_widget(
-            self.settings_box,
-            min_width=450,
-        )
-
-        bottom_row.addWidget(camera_settings_scroll, 5)
+        bottom_row.addWidget(self.settings_box, 5)
         bottom_row.addWidget(self.preview_box, 8)
         layout.addLayout(bottom_row, 1)
+
+        def responsive_device(width):
+            set_stacked(existing_row, width < 850)
+            set_stacked(create_row, width < 700)
+            set_stacked(bottom_row, width < 850)
+
+        bind_width(
+            self.camera_scroll.viewport(),
+            responsive_device
+        )
 
         self.refresh_sku_btn.clicked.connect(lambda: self.refresh_camera_sku_list(True))
         self.refresh_btn.clicked.connect(self.refresh_cameras)
@@ -817,6 +844,7 @@ class DevicePage(QWidget):
         acquisition_form.setHorizontalSpacing(10)
         acquisition_form.setVerticalSpacing(6)
         acquisition_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        acquisition_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         acquisition_form.addRow("Width", self.width_input)
         acquisition_form.addRow("Camera / patch height", self.height_input)
         acquisition_form.addRow("Final stitch height", self.final_height_input)
@@ -841,6 +869,7 @@ class DevicePage(QWidget):
         transport_form.setHorizontalSpacing(10)
         transport_form.setVerticalSpacing(6)
         transport_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        transport_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         transport_form.addRow("Stream buffers", self.stream_buffers_input)
         transport_form.addRow("Packet size", self.packet_size_input)
         transport_form.addRow("Packet delay", self.packet_delay_input)
@@ -894,6 +923,7 @@ class DevicePage(QWidget):
         preview_title.setObjectName("SectionTitle")
         self.capture_status_label = QLabel("Status: Waiting")
         self.capture_status_label.setObjectName("StatusBadge")
+        self.capture_status_label.setWordWrap(True)
         preview_header.addWidget(preview_title)
         preview_header.addStretch(1)
         preview_header.addWidget(self.capture_status_label)
@@ -905,10 +935,10 @@ class DevicePage(QWidget):
 
         self.preview_label = ClickablePreviewLabel("No Image · click to enlarge")
         self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setMinimumHeight(410)
+        self.preview_label.setMinimumHeight(200)
         self.preview_label.setContentsMargins(0, 0, 0, 0)
         self.preview_label.setCursor(Qt.PointingHandCursor)
-        self.preview_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.preview_label.setStyleSheet("""
             QLabel {
                 background-color: #FFFFFF;
@@ -1390,7 +1420,7 @@ class DevicePage(QWidget):
         )
 
         self.preview_label.setText("")
-        self.preview_label.setPixmap(scaled)
+        self.preview_label.setPixmap(pixmap)
 
         if self.preview_dialog is not None and self.preview_dialog.isVisible():
             self.preview_dialog.set_pixmap(pixmap)

@@ -7,6 +7,15 @@ from PyQt5.QtWidgets import (
     QMessageBox
 )
 
+from PyQt5.QtWidgets import QGridLayout, QSizePolicy
+
+from src.UI.responsive_ui import scroll_container
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+)
+
 from src.COMMON.axis_status_service import AxisStatusService
 
 
@@ -47,7 +56,13 @@ class AxisStatusPage(QWidget):
     def _build_ui(self):
         self.setStyleSheet("QWidget { background-color: #f5f5f5; }")
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        content = QWidget()
+
+        root = QVBoxLayout(content)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
 
@@ -86,13 +101,24 @@ class AxisStatusPage(QWidget):
                 border:1px solid #ececec;
             }
         """)
-        info = QHBoxLayout(info_panel)
+        info = QGridLayout(info_panel)
         info.setContentsMargins(14, 10, 14, 10)
         info.setSpacing(12)
 
         recipe_no_title = QLabel("Active Recipe:")
         recipe_no_title.setStyleSheet("font: 800 12px 'Segoe UI'; color:#222; border:none;")
-        info.addWidget(recipe_no_title)
+        recipe_group = QWidget()
+        recipe_group.setObjectName("AxisRecipeInfo")
+        recipe_group.setStyleSheet(
+            "QWidget#AxisRecipeInfo { background:transparent; }"
+        )
+
+        recipe_l = QHBoxLayout(recipe_group)
+        recipe_l.setContentsMargins(0, 0, 0, 0)
+        recipe_l.setSpacing(8)
+
+        recipe_no_title.setWordWrap(True)
+        recipe_l.addWidget(recipe_no_title)
 
         self.loaded_recipe_no_lbl = QLabel("UNKNOWN")
         self.loaded_recipe_no_lbl.setStyleSheet("""
@@ -104,15 +130,21 @@ class AxisStatusPage(QWidget):
                 font: 900 12px 'Segoe UI';
             }
         """)
-        info.addWidget(self.loaded_recipe_no_lbl)
+        self.loaded_recipe_no_lbl.setWordWrap(True)
+        recipe_l.addWidget(self.loaded_recipe_no_lbl)
+        recipe_l.addStretch(1)
+
+        info.addWidget(recipe_group, 0, 0)
 
         self.active_sku_lbl = QLabel("SKU: UNKNOWN")
         self.active_sku_lbl.setStyleSheet("font: 800 12px 'Segoe UI'; color:#333; border:none;")
-        info.addWidget(self.active_sku_lbl)
+        self.active_sku_lbl.setWordWrap(True)
+        info.addWidget(self.active_sku_lbl, 0, 1)
 
         self.recipe_status_lbl = QLabel("PostgreSQL State: UNKNOWN")
         self.recipe_status_lbl.setStyleSheet("font: 800 12px 'Segoe UI'; color:#333; border:none;")
-        info.addWidget(self.recipe_status_lbl)
+        self.recipe_status_lbl.setWordWrap(True)
+        info.addWidget(self.recipe_status_lbl, 1, 0)
 
         self.overall_status_lbl = QLabel("Overall: UNKNOWN")
         self.overall_status_lbl.setAlignment(Qt.AlignCenter)
@@ -125,9 +157,26 @@ class AxisStatusPage(QWidget):
                 font: 900 12px 'Segoe UI';
             }
         """)
-        info.addWidget(self.overall_status_lbl)
+        self.overall_status_lbl.setWordWrap(True)
+        info.addWidget(self.overall_status_lbl, 1, 1)
 
-        info.addStretch()
+        info_widgets = [
+            recipe_group,
+            self.active_sku_lbl,
+            self.recipe_status_lbl,
+            self.overall_status_lbl,
+        ]
+
+        for widget in info_widgets:
+            widget.setSizePolicy(
+                QSizePolicy.Expanding,
+                QSizePolicy.Preferred
+            )
+
+        reflow_grid(info, info_widgets, 2)
+
+        self._axis_info_grid = info
+        self._axis_info_widgets = info_widgets
         root.addWidget(info_panel)
 
         # Table panel
@@ -188,7 +237,24 @@ class AxisStatusPage(QWidget):
         header_view.setStretchLastSection(False)
 
         self.table.verticalHeader().setDefaultSectionSize(30)
-        self.table.setMinimumHeight(420)
+        self.table.setMinimumHeight(180)
+
+        self.table.setSizePolicy(
+            QSizePolicy.Expanding,
+            QSizePolicy.Expanding
+        )
+
+        self.table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded
+        )
+
+        self.table.setHorizontalScrollMode(
+            QTableWidget.ScrollPerPixel
+        )
+
+        self.table.setVerticalScrollMode(
+            QTableWidget.ScrollPerPixel
+        )
 
         table_layout.addWidget(self.table)
         root.addWidget(table_panel, 1)
@@ -241,44 +307,99 @@ class AxisStatusPage(QWidget):
 
         self.status_msg_lbl = QLabel("Status: Waiting...")
         self.status_msg_lbl.setStyleSheet("font: 800 11px 'Segoe UI'; color:#444;")
+        self.status_msg_lbl.setWordWrap(True)
         root.addWidget(self.status_msg_lbl)
+
+        title.setWordWrap(True)
+        self.refresh_state_lbl.setWordWrap(True)
+
+        self._axis_scroll = scroll_container(
+            content,
+            "AxisStatusScroll"
+        )
+
+        outer.addWidget(self._axis_scroll, 1)
+
+        def responsive_axis(width):
+
+            columns = (
+                4 if width >= 1350 else
+                2 if width >= 600 else 1
+            )
+
+            reflow_grid(
+                info,
+                info_widgets,
+                columns
+            )
+
+            set_stacked(h, width < 460)
+            set_stacked(recipe_l, width < 400)
+            set_stacked(btn_row, width < 360)
+
+            self._resize_table_columns()
+
+        bind_width(
+            self._axis_scroll.viewport(),
+            responsive_axis
+        )
+
+        bind_width(
+            self.table.viewport(),
+            lambda _width: self._resize_table_columns()
+        )
 
         QTimer.singleShot(0, self._resize_table_columns)
 
+
     def _resize_table_columns(self):
-        try:
-            total_width = self.table.viewport().width()
+        """Preserve readable columns at every available width."""
 
-            if total_width <= 100:
-                return
+        header = self.table.horizontalHeader()
 
-            total_width = total_width - 6
+        minimum_widths = [
+            95,    # Target
+            180,   # Axis
+            105,   # Position
+            150,   # Current Live Value
+            155,   # Active Recipe Value
+            145,   # PostgreSQL Value
+            80,    # Enabled
+            80,    # Homed
+            70,    # Fault
+            255,   # Status
+        ]
 
-            ratios = [
-                0.08,  # Target
-                0.18,  # Axis
-                0.09,  # Position
-                0.12,  # Current Live Value
-                0.12,  # Active Recipe Value
-                0.12,  # PostgreSQL Value
-                0.07,  # Enabled
-                0.07,  # Homed
-                0.06,  # Fault
-                0.09,  # Status
-            ]
+        base = [
+            max(
+                width,
+                header.sectionSizeHint(col) + 12,
+                header.minimumSectionSize()
+            )
+            for col, width in enumerate(minimum_widths)
+        ]
 
-            used = 0
-            for col, ratio in enumerate(ratios):
-                if col == len(ratios) - 1:
-                    width = max(110, total_width - used)
-                else:
-                    width = max(65, int(total_width * ratio))
-                    used += width
+        available = max(
+            1,
+            self.table.viewport().width()
+        )
 
-                self.table.setColumnWidth(col, width)
+        required = sum(base)
+        extra = max(0, available - required)
 
-        except Exception:
-            pass
+        widths = [
+            width + (extra * width // required)
+            for width in base
+        ]
+
+        if extra:
+            widths[-1] += available - sum(widths)
+
+        for column, width in enumerate(widths):
+            if self.table.columnWidth(column) != width:
+                self.table.setColumnWidth(
+                    column, width
+                )
 
     # ------------------------------------------------------------
     # REFRESH
@@ -322,6 +443,7 @@ class AxisStatusPage(QWidget):
 
     def _set_item(self, row, col, text, status=None):
         item = QTableWidgetItem(str(text))
+        item.setToolTip(str(text))
         item.setTextAlignment(Qt.AlignCenter)
 
         if status in ("OK", "LIVE ONLY"):

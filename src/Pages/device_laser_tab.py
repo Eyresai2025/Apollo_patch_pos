@@ -29,6 +29,12 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from src.UI.phase2a_ui import (
+    FitPixmapLabel,
+    WheelSafeComboBox,
+    bind_width,
+    set_stacked,
+)
 from src.device.sku_device_profile_store import SKUDeviceProfileStore
 from src.device.teledyne_laser_manager import TeledyneLaserManager
 from src.workers.laser_live_profile_worker import LaserLiveProfileWorker
@@ -172,8 +178,12 @@ class DeviceLaserTab(QWidget):
 
         existing = QHBoxLayout()
         existing.addWidget(QLabel("Existing SKU"))
-        self.existing_sku_combo = QComboBox()
+        self.existing_sku_combo = WheelSafeComboBox()
         self.existing_sku_combo.setMinimumHeight(30)
+        self.existing_sku_combo.setMinimumContentsLength(12)
+        self.existing_sku_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
         existing.addWidget(self.existing_sku_combo, 1)
         self.refresh_sku_btn = QPushButton("Refresh SKU List")
         self.load_btn = QPushButton("Load Existing Profile")
@@ -198,8 +208,12 @@ class DeviceLaserTab(QWidget):
 
         discovery = QHBoxLayout()
         self.refresh_lasers_btn = QPushButton("Refresh Lasers")
-        self.detected_laser_combo = QComboBox()
+        self.detected_laser_combo = WheelSafeComboBox()
         self.detected_laser_combo.setMinimumHeight(30)
+        self.detected_laser_combo.setMinimumContentsLength(16)
+        self.detected_laser_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
         self.use_detected_btn = QPushButton("Use Detected Laser for Current Zone")
         discovery.addWidget(self.refresh_lasers_btn)
         discovery.addWidget(self.detected_laser_combo, 1)
@@ -221,7 +235,18 @@ class DeviceLaserTab(QWidget):
             "Zone", "Serial", "Name", "Enabled", "Profiles", "Scan rate", "Y displacement µm"
         ])
         self.summary_table.verticalHeader().setVisible(False)
-        self.summary_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.summary_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.Interactive
+        )
+        for column, width in enumerate(
+            [110, 120, 150, 80, 100, 110, 155]
+        ):
+            self.summary_table.setColumnWidth(column, width)
+
+        self.summary_table.setHorizontalScrollMode(
+            QAbstractItemView.ScrollPerPixel
+        )
+        self.summary_table.setMinimumHeight(120)
         self.summary_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.summary_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.summary_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -234,9 +259,19 @@ class DeviceLaserTab(QWidget):
         body.setSpacing(10)
         editor = self._build_editor()
         preview = self._build_preview()
-        body.addWidget(self._scrollable(editor), 6)
+        editor_scroll = self._scrollable(editor)
+        body.addWidget(editor_scroll, 6)
         body.addWidget(preview, 5)
         root.addLayout(body, 1)
+        self._responsive_body = body
+
+        def responsive_device_laser(width):
+            set_stacked(existing, width < 760)
+            set_stacked(create, width < 480)
+            set_stacked(discovery, width < 650)
+            set_stacked(body, width < 850)
+
+        self._responsive_device_laser = responsive_device_laser
 
         self.refresh_sku_btn.clicked.connect(lambda: self.refresh_sku_list(True))
         self.load_btn.clicked.connect(self.load_existing_profile)
@@ -245,11 +280,19 @@ class DeviceLaserTab(QWidget):
         self.refresh_lasers_btn.clicked.connect(self.refresh_lasers)
         self.use_detected_btn.clicked.connect(self.use_detected_laser)
 
+    def bind_responsive_viewport(self, viewport):
+        bind_width(viewport, self._responsive_device_laser)
+
     def _scrollable(self, widget: QWidget) -> QScrollArea:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setMinimumHeight(300)
+        scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Expanding
+        )
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -266,7 +309,7 @@ class DeviceLaserTab(QWidget):
 
         zone_row = QHBoxLayout()
         zone_row.addWidget(QLabel("Role profile"))
-        self.zone_combo = QComboBox()
+        self.zone_combo = WheelSafeComboBox()
         self.zone_combo.addItems(list(ZONE_LABEL_TO_KEY))
         zone_row.addWidget(self.zone_combo, 1)
         self.enabled_check = QCheckBox("Enabled")
@@ -297,20 +340,24 @@ class DeviceLaserTab(QWidget):
         self.z_scale_edit = QLineEdit()
         self.invalid_value_edit = QLineEdit()
 
-        self.output_type_combo = QComboBox(); self.output_type_combo.addItems(["Linescan3D"])
-        self.data_type_combo = QComboBox(); self.data_type_combo.addItems(["UniformX Z"])
-        self.range_mode_combo = QComboBox(); self.range_mode_combo.addItems(["Mid", "Near", "Far"])
-        self.resolution_combo = QComboBox(); self.resolution_combo.addItems(["High", "Medium", "Low"])
-        self.trigger_mode_combo = QComboBox(); self.trigger_mode_combo.addItems(["Off", "On"])
-        self.trigger_source_combo = QComboBox(); self.trigger_source_combo.addItems(["Software", "Line0", "Line1"])
-        self.trigger_activation_combo = QComboBox(); self.trigger_activation_combo.addItems(["RisingEdge", "FallingEdge"])
-        self.output_format_combo = QComboBox(); self.output_format_combo.addItems(["Profile"])
+        self.output_type_combo = WheelSafeComboBox(); self.output_type_combo.addItems(["Linescan3D"])
+        self.data_type_combo = WheelSafeComboBox(); self.data_type_combo.addItems(["UniformX Z"])
+        self.range_mode_combo = WheelSafeComboBox(); self.range_mode_combo.addItems(["Mid", "Near", "Far"])
+        self.resolution_combo = WheelSafeComboBox(); self.resolution_combo.addItems(["High", "Medium", "Low"])
+        self.trigger_mode_combo = WheelSafeComboBox(); self.trigger_mode_combo.addItems(["Off", "On"])
+        self.trigger_source_combo = WheelSafeComboBox(); self.trigger_source_combo.addItems(["Software", "Line0", "Line1"])
+        self.trigger_activation_combo = WheelSafeComboBox(); self.trigger_activation_combo.addItems(["RisingEdge", "FallingEdge"])
+        self.output_format_combo = WheelSafeComboBox(); self.output_format_combo.addItems(["Profile"])
         self.aspect_lock_check = QCheckBox(); self.aspect_lock_check.setChecked(True)
         self.use_user_set_check = QCheckBox(); self.use_user_set_check.setChecked(True)
 
         form = QFormLayout()
         form.setHorizontalSpacing(10)
         form.setVerticalSpacing(6)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(
+            QFormLayout.AllNonFixedFieldsGrow
+        )
         form.addRow("Laser serial / ID", self.serial_edit)
         form.addRow("Laser name", self.name_edit)
         form.addRow("Label", self.label_edit)
@@ -351,7 +398,7 @@ class DeviceLaserTab(QWidget):
         readback_title.setObjectName("SectionTitle")
         root.addWidget(readback_title)
         self.expected_readback_edit = QPlainTextEdit()
-        self.expected_readback_edit.setMinimumHeight(150)
+        self.expected_readback_edit.setMinimumHeight(100)
         self.expected_readback_edit.setPlaceholderText("Optional expected_readback JSON")
         root.addWidget(self.expected_readback_edit)
 
@@ -362,6 +409,12 @@ class DeviceLaserTab(QWidget):
         actions.addWidget(self.store_zone_btn)
         actions.addWidget(self.apply_btn)
         root.addLayout(actions)
+
+        def responsive_editor(width):
+            set_stacked(zone_row, width < 320)
+            set_stacked(actions, width < 480)
+
+        bind_width(box, responsive_editor)
 
         self.zone_combo.currentTextChanged.connect(self._zone_changed)
         self.store_zone_btn.clicked.connect(self.store_form_to_zone)
@@ -375,11 +428,15 @@ class DeviceLaserTab(QWidget):
         root.setSpacing(8)
         self.preview_status = QLabel("Status: Waiting")
         self.preview_status.setObjectName("StatusBadge")
+        self.preview_status.setWordWrap(True)
         root.addWidget(self.preview_status)
-        self.preview_label = QLabel("No Laser Profile")
+        self.preview_label = FitPixmapLabel("No Laser Profile")
         self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setMinimumHeight(410)
-        self.preview_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.preview_label.setMinimumHeight(200)
+        self.preview_label.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
         self.preview_label.setStyleSheet(
             "QLabel { background:#FFFFFF; color:#64748B; border:1px solid #D8E0EA; "
             "border-radius:9px; font-size:14px; font-weight:600; }"
@@ -394,6 +451,11 @@ class DeviceLaserTab(QWidget):
         buttons.addWidget(self.start_preview_btn)
         buttons.addWidget(self.stop_preview_btn)
         root.addLayout(buttons)
+
+        bind_width(
+            box,
+            lambda width: set_stacked(buttons, width < 320)
+        )
         self.start_preview_btn.clicked.connect(self.start_preview)
         self.stop_preview_btn.clicked.connect(self.stop_preview)
         return box
@@ -804,14 +866,8 @@ class DeviceLaserTab(QWidget):
     def _on_preview_frame(self, image, metrics) -> None:
         pixmap = QPixmap.fromImage(image)
         self._last_preview_pixmap = pixmap
-        shown = pixmap.scaled(
-            max(100, self.preview_label.width() - 8),
-            max(100, self.preview_label.height() - 8),
-            Qt.KeepAspectRatio,
-            Qt.FastTransformation,
-        )
         self.preview_label.setText("")
-        self.preview_label.setPixmap(shown)
+        self.preview_label.setPixmap(pixmap)
         self.preview_status.setText(
             f"Status: {metrics.get('decision', '-')} | "
             f"valid={metrics.get('valid_points_percent', 0)}%"

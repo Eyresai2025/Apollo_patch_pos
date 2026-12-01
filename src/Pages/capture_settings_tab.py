@@ -28,6 +28,9 @@ from src.COMMON.camera_role_mapping import (
     format_camera_role_mapping,
 )
 
+from src.UI.phase2a_ui import bind_width, set_stacked
+from src.UI.responsive_ui import scroll_container
+
 import cv2
 import numpy as np
 
@@ -1256,6 +1259,11 @@ class AutoPLCFFCProcessTab(QWidget):
 
         scroll = QScrollArea()
         scroll.setObjectName("CaptureScroll")
+        scroll.setMinimumSize(0, 0)
+        scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -1277,6 +1285,7 @@ class AutoPLCFFCProcessTab(QWidget):
             form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             form.setFormAlignment(Qt.AlignTop)
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             return form
 
         def panel(title_text):
@@ -1310,6 +1319,7 @@ class AutoPLCFFCProcessTab(QWidget):
         subtitle = QLabel("SKU-based PLC software capture with validated shared bead / innerwall sequencing")
         subtitle.setObjectName("PageSubtitle")
         header_text_l.addWidget(title)
+        subtitle.setWordWrap(True)
         header_text_l.addWidget(subtitle)
         header_l.addLayout(header_text_l)
         header_l.addStretch()
@@ -1330,8 +1340,8 @@ class AutoPLCFFCProcessTab(QWidget):
         self.sku_combo = StrictWheelComboBox()
         self.sku_combo.setEditable(False)
         self.sku_combo.setPlaceholderText("Select an available SKU profile")
-        self.sku_combo.setMinimumWidth(240)
-        self.sku_combo.setMinimumContentsLength(22)
+        self.sku_combo.setMinimumWidth(110)
+        self.sku_combo.setMinimumContentsLength(10)
         self.sku_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.sku_combo.setToolTip(
             "SKU profiles found under media/Camera_Profiles/<SKU>/camera_profile.json"
@@ -1566,6 +1576,7 @@ class AutoPLCFFCProcessTab(QWidget):
             "Five logical roles are shown. Bead and Innerwall may share a serial while retaining independent settings."
         )
         cam_hint.setObjectName("TableHint")
+        cam_hint.setWordWrap(True)
         cam_head.addWidget(cam_hint)
         cam_head.addStretch()
         cam_l.addLayout(cam_head)
@@ -1578,10 +1589,19 @@ class AutoPLCFFCProcessTab(QWidget):
             "Buffers", "Packet", "Delay"
         ])
         header = self.camera_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Stretch)
+        header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(68)
         header.setDefaultAlignment(Qt.AlignCenter)
+        for col, width in enumerate([
+            110, 125, 85, 80, 90, 95, 90,
+            100, 95, 80, 80, 80, 80
+        ]):
+            self.camera_table.setColumnWidth(col, width)
+
+        self.camera_table.setHorizontalScrollMode(
+            QTableWidget.ScrollPerPixel
+        )
         self.camera_table.verticalHeader().setDefaultSectionSize(30)
         self.camera_table.verticalHeader().setFixedWidth(28)
         self.camera_table.setAlternatingRowColors(True)
@@ -1748,7 +1768,7 @@ class AutoPLCFFCProcessTab(QWidget):
 
         self.terminal = QTextEdit()
         self.terminal.setReadOnly(True)
-        self.terminal.setMinimumHeight(210)
+        self.terminal.setMinimumHeight(120)
         self.terminal.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         terminal_l.addWidget(self.terminal, 1)
 
@@ -1761,6 +1781,18 @@ class AutoPLCFFCProcessTab(QWidget):
 
         main.addWidget(terminal_box, 1)
         self.setStyleSheet(self._style())
+
+        def responsive_capture(width):
+            set_stacked(top_row, width < 1100)
+            set_stacked(cap_columns, width < 1050)
+            set_stacked(bottom_row, width < 950)
+            set_stacked(rate_row, width < 750)
+            set_stacked(btn_row, width < 500)
+
+        bind_width(
+            scroll.viewport(),
+            responsive_capture
+        )
 
     # -----------------------------------------------------
     def _style(self):

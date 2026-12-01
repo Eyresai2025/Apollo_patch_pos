@@ -11,6 +11,24 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QPixmap
 
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    WheelSafeComboBox,
+    FitPixmapLabel,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2d_ui import (
+    field,
+    configure_combo,
+)
+
+
+
 from src.COMMON.full_hardware_check import start_full_hardware_check_from_test_page
 from src.COMMON.plc_result_sender import test_plc_result_bit
 from src.COMMON.db import save_test_mode_result, get_alarm_service
@@ -268,7 +286,11 @@ class HardwareTestTab(QWidget):
             }
         """)
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        content = QWidget()
+        root = QVBoxLayout(content)
         root.setContentsMargins(10, 8, 10, 10)
         root.setSpacing(9)
 
@@ -294,6 +316,8 @@ class HardwareTestTab(QWidget):
         )
         subtitle.setStyleSheet("font: 500 10px 'Segoe UI'; color:#667085;")
         title_wrap.addWidget(title)
+        title.setWordWrap(True)
+        subtitle.setWordWrap(True)
         title_wrap.addWidget(subtitle)
         header_layout.addLayout(title_wrap)
         header_layout.addStretch()
@@ -330,7 +354,7 @@ class HardwareTestTab(QWidget):
         # Progress and summary
         # ------------------------------------------------------------------
         progress_card = _card("ProgressCard")
-        progress_layout = QHBoxLayout(progress_card)
+        progress_layout = QVBoxLayout(progress_card)
         progress_layout.setContentsMargins(14, 9, 14, 9)
         progress_layout.setSpacing(12)
 
@@ -342,7 +366,8 @@ class HardwareTestTab(QWidget):
         self.p_label.setStyleSheet("font:800 10px 'Segoe UI'; color:#344054;")
         status_wrap.addWidget(status_caption)
         status_wrap.addWidget(self.p_label)
-        progress_layout.addLayout(status_wrap, 2)
+        self.p_label.setWordWrap(True)
+        progress_layout.addLayout(status_wrap)
 
         self.pbar = QProgressBar()
         self.pbar.setRange(0, 100)
@@ -360,7 +385,7 @@ class HardwareTestTab(QWidget):
                 border-radius:4px;
             }
         """)
-        progress_layout.addWidget(self.pbar, 4)
+        progress_layout.addWidget(self.pbar)
 
         def summary_stat(caption, initial, fg, bg):
             frame = QFrame()
@@ -385,21 +410,23 @@ class HardwareTestTab(QWidget):
         check_card, self.checking_count_label = summary_stat("CHECKING", "0", "#B45309", "#FFFAEB")
         fail_card, self.failed_count_label = summary_stat("FAILED", "0", "#B91C1C", "#FEF3F2")
         wait_card, self.waiting_count_label = summary_stat("WAITING", "4", "#64748B", "#F2F4F7")
-        for card in (ready_card, check_card, fail_card, wait_card):
-            progress_layout.addWidget(card)
+        summary_cards = [
+            ready_card, check_card,
+            fail_card, wait_card,
+        ]
+
+        summary_grid = QGridLayout()
+
+        reflow_grid(summary_grid, summary_cards, 2)
+
+        progress_layout.addLayout(summary_grid)
 
         root.addWidget(progress_card)
 
         # ------------------------------------------------------------------
         # Hardware cards
         # ------------------------------------------------------------------
-        page_scroll = QScrollArea()
-        page_scroll.setWidgetResizable(True)
 
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setContentsMargins(0, 0, 0, 0)
-        scroll_layout.setSpacing(8)
 
         grid_wrap = _card("GridCard")
         grid = QGridLayout(grid_wrap)
@@ -459,6 +486,8 @@ class HardwareTestTab(QWidget):
                 "PLC": "Controller communication and result-bit verification",
             }.get(name, "Hardware readiness")
             description_label = QLabel(description)
+            description_label.setWordWrap(True)
+            name_label.setWordWrap(True)
             description_label.setStyleSheet("font:500 8px 'Segoe UI'; color:#7A8699;")
             title_wrap.addWidget(name_label)
             title_wrap.addWidget(description_label)
@@ -472,6 +501,13 @@ class HardwareTestTab(QWidget):
             header_row.addStretch()
             header_row.addWidget(status_chip)
             card_layout.addLayout(header_row)
+
+            bind_width(
+                frame,
+                lambda width: set_stacked(
+                    header_row, width < 320
+                )
+            )
 
             body = QFrame()
             body.setObjectName("StatusBody")
@@ -494,6 +530,20 @@ class HardwareTestTab(QWidget):
                     self.light_checks[key] = checkbox
                     checks_grid.addWidget(checkbox, (i - 1) // 3, (i - 1) % 3)
                 body_layout.addLayout(checks_grid)
+
+                check_widgets = list(
+                    self.light_checks.values()
+                )
+
+                bind_width(
+                    frame,
+                    lambda width: reflow_grid(
+                        checks_grid,
+                        check_widgets,
+                        3 if width >= 550 else
+                        2 if width >= 330 else 1
+                    )
+                )
 
                 divider = QFrame()
                 divider.setFixedHeight(1)
@@ -528,20 +578,21 @@ class HardwareTestTab(QWidget):
             "PLC", "plc.png", "PLC"
         )
 
-        grid.addWidget(w1, 0, 0)
-        grid.addWidget(w2, 0, 1)
-        grid.addWidget(w3, 1, 0)
-        grid.addWidget(w4, 1, 1)
+        hardware_cards = [w1, w2, w3, w4]
 
-        scroll_layout.addWidget(grid_wrap)
-        page_scroll.setWidget(scroll_widget)
-        root.addWidget(page_scroll, 1)
+        reflow_grid(
+            grid,
+            hardware_cards,
+            1
+        )
+
+        root.addWidget(grid_wrap, 1)
 
         # ------------------------------------------------------------------
         # Action bar
         # ------------------------------------------------------------------
         action_card = _card("ActionCard")
-        action_layout = QHBoxLayout(action_card)
+        action_layout = QGridLayout(action_card)
         action_layout.setContentsMargins(11, 8, 11, 8)
         action_layout.setSpacing(8)
 
@@ -573,10 +624,10 @@ class HardwareTestTab(QWidget):
             "Pulse and verify the configured PLC REJECT result bit.",
         )
         self.emergency_stop_btn = make_button(
-            "Emergency Stop",
+            "Stop Request (UI only)",
             "DangerButton",
             self.emergency_stop,
-            "Request the Test Mode emergency-stop action.",
+            "Updates the UI only. Does not stop the physical machine.",
         )
         self.report_btn = make_button(
             "Generate Report",
@@ -591,14 +642,63 @@ class HardwareTestTab(QWidget):
             "Close Test Mode and return to the Live page.",
         )
 
-        action_layout.addWidget(self.run_check_btn)
-        action_layout.addWidget(self.accept_test_btn)
-        action_layout.addWidget(self.reject_test_btn)
-        action_layout.addWidget(self.emergency_stop_btn)
-        action_layout.addWidget(self.report_btn)
-        action_layout.addStretch()
-        action_layout.addWidget(self.close_btn)
+        action_buttons = [
+            self.run_check_btn,
+            self.accept_test_btn,
+            self.reject_test_btn,
+            self.emergency_stop_btn,
+            self.report_btn,
+            self.close_btn,
+        ]
+
+        reflow_grid(
+            action_layout,
+            action_buttons,
+            1
+        )
+
         root.addWidget(action_card)
+
+        self._phase2f_scroll = scroll_container(
+            content, "HardwareReadinessScroll"
+        )
+
+        outer.addWidget(self._phase2f_scroll, 1)
+
+        self._phase2f_hardware_grid = grid
+        self._phase2f_hardware_cards = hardware_cards
+
+        def responsive_hardware(width):
+
+            compact = width < 700
+
+            accent.setVisible(not compact)
+            set_stacked(header_layout, compact)
+
+            reflow_grid(
+                summary_grid,
+                summary_cards,
+                4 if width >= 650 else
+                2 if width >= 360 else 1
+            )
+
+            reflow_grid(
+                grid,
+                hardware_cards,
+                2 if width >= 900 else 1
+            )
+
+            reflow_grid(
+                action_layout,
+                action_buttons,
+                3 if width >= 1000 else
+                2 if width >= 590 else 1
+            )
+
+        bind_width(
+            self._phase2f_scroll.viewport(),
+            responsive_hardware
+        )
 
         _set(self.m99_dot, self.m99_txt, "off", "PLC check not started.")
         _set(self.lights_dot, self.lights_txt, "off", "Select Light 1 to Light 5 if working.")
@@ -1010,6 +1110,14 @@ class TestModePage(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideNone)
+
+        self.tabs.setMinimumSize(0, 0)
+
+        self.tabs.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Expanding
+        )
 
         has_hardware = bool(
             session is None
@@ -1062,6 +1170,7 @@ class TestModePage(QWidget):
         if self.tabs.count() == 0:
             denied = QLabel("Your role does not have access to System Monitor functions.")
             denied.setAlignment(Qt.AlignCenter)
+            denied.setWordWrap(True)
             denied.setStyleSheet("font: 700 13px 'Segoe UI'; color:#667085;")
             root.addWidget(denied, 1)
         else:

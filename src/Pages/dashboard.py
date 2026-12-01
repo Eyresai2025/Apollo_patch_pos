@@ -5,6 +5,24 @@ from datetime import datetime, timedelta
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    ScopedWheelGuard,
+    WheelSafeComboBox,
+    FitPixmapLabel,
+)
+
+from src.UI.responsive_ui import scroll_container
+
+from src.UI.phase2d_ui import (
+    field,
+    configure_combo,
+)
+
+
+
 from PyQt5 import QtCore, QtGui, QtWidgets, QtPrintSupport # type: ignore
 
 
@@ -29,6 +47,7 @@ class InspectionDataStore:
         self.records = []
 
     def load_demo_records(self, days=10, n=2500):
+        self.is_demo = True
         skus = ["SKU-A", "SKU-B", "SKU-C", "SKU-D", "SKU-E"]
         defects = [
             "Tread blisters", "Segment flash", "Shoulder crack", "Sidewall flash",
@@ -135,14 +154,17 @@ class StatCard(CardWidget):
 
         self.lbl_title = QtWidgets.QLabel(title)
         self.lbl_title.setStyleSheet("color:#475569; font-size:12px; font-weight:600;")
+        self.lbl_title.setWordWrap(True)
         layout.addWidget(self.lbl_title)
 
         self.lbl_value = QtWidgets.QLabel(value)
         self.lbl_value.setStyleSheet(f"color:#0f172a; font-size:26px; font-weight:800;")
+        self.lbl_value.setWordWrap(True)
         layout.addWidget(self.lbl_value)
 
         self.lbl_sub = QtWidgets.QLabel(subtitle)
         self.lbl_sub.setStyleSheet("color:#64748b; font-size:11px;")
+        self.lbl_sub.setWordWrap(True)
         layout.addWidget(self.lbl_sub)
 
         # Accent bar
@@ -195,7 +217,8 @@ class ListCard(CardWidget):
             left.setStyleSheet("color:#334155; font-size:11px; font-weight:600;")
             right = QtWidgets.QLabel(str(count))
             right.setStyleSheet("color:#0f172a; font-size:11px; font-weight:800;")
-            row.addWidget(left)
+            left.setWordWrap(True)
+            row.addWidget(left, 1)
             row.addStretch(1)
             row.addWidget(right)
 
@@ -250,9 +273,13 @@ class FilterBar(CardWidget):
         super().__init__(parent=parent, radius=18)
 
         # Make bar shorter
-        self.setFixedHeight(56)
+        self.setMinimumHeight(0)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding,
+            QtWidgets.QSizePolicy.Preferred
+        )
 
-        lay = QtWidgets.QHBoxLayout(self)
+        lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(14, 8, 14, 8)
         lay.setSpacing(10)
 
@@ -275,15 +302,19 @@ class FilterBar(CardWidget):
         self.dt_from = QtWidgets.QDateTimeEdit()
         self.dt_from.setCalendarPopup(True)
         self.dt_from.setDisplayFormat("yyyy-MM-dd HH:mm")
-        self.dt_from.setFixedSize(150, 30)
+        self.dt_from.setMinimumWidth(180)
+        self.dt_from.setMinimumHeight(34)
 
         self.dt_to = QtWidgets.QDateTimeEdit()
         self.dt_to.setCalendarPopup(True)
         self.dt_to.setDisplayFormat("yyyy-MM-dd HH:mm")
-        self.dt_to.setFixedSize(150, 30)
+        self.dt_to.setMinimumWidth(180)
+        self.dt_to.setMinimumHeight(34)
 
-        self.cmb_sku = QtWidgets.QComboBox()
-        self.cmb_sku.setFixedSize(140, 30)
+        self.cmb_sku = WheelSafeComboBox()
+        self.cmb_sku.setMinimumWidth(120)
+        self.cmb_sku.setMinimumHeight(34)
+        configure_combo(self.cmb_sku)
         self.cmb_sku.addItem("All SKUs")
         self.cmb_sku.addItems(skus)
 
@@ -342,7 +373,7 @@ class FilterBar(CardWidget):
         # ----------- Buttons (you can keep style) -----------
         self.btn_apply = QtWidgets.QPushButton("Apply")
         self.btn_apply.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_apply.setFixedSize(64, 30)
+        self.btn_apply.setMinimumHeight(32)
         self.btn_apply.setStyleSheet("""
             QPushButton {
                 background:#571c86; color:#fff;
@@ -369,19 +400,35 @@ class FilterBar(CardWidget):
         """)
 
         # Layout
-        lay.addWidget(mk_label("From:"))
-        lay.addWidget(self.dt_from)
+        filter_grid = QtWidgets.QGridLayout()
 
-        lay.addWidget(mk_label("To:"))
-        lay.addWidget(self.dt_to)
+        filter_widgets = [
+            field("From", self.dt_from),
+            field("To", self.dt_to),
+            field("SKU", self.cmb_sku),
+            self.btn_apply,
+            self.btn_export,
+        ]
 
-        lay.addSpacing(10)
-        lay.addWidget(mk_label("SKU:", strong=True))
-        lay.addWidget(self.cmb_sku)
+        reflow_grid(filter_grid, filter_widgets, 1)
+        lay.addLayout(filter_grid)
 
-        lay.addStretch(1)
-        lay.addWidget(self.btn_apply)
-        lay.addWidget(self.btn_export)
+        def responsive_filters(width):
+            columns = (
+                5 if width >= 1150 else
+                3 if width >= 720 else
+                2 if width >= 460 else 1
+            )
+
+            reflow_grid(
+                filter_grid,
+                filter_widgets,
+                columns
+            )
+
+        bind_width(self, responsive_filters)
+
+        self._wheel_guard = ScopedWheelGuard(self)
 
         # Signals
         self.btn_apply.clicked.connect(self._emit_apply)
@@ -452,11 +499,16 @@ class DashboardCardsPage(QtWidgets.QWidget):
 
         # Filter bar
         self.filter_bar = FilterBar(self.store.available_skus())
-        root.addWidget(self.filter_bar)
 
         # Scroll area for cards
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
+
+        scroll.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored,
+            QtWidgets.QSizePolicy.Ignored
+        )
+        scroll.setMinimumSize(0, 0)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setStyleSheet("QScrollArea { background: transparent; }")
         root.addWidget(scroll, 1)
@@ -464,7 +516,29 @@ class DashboardCardsPage(QtWidgets.QWidget):
         body = QtWidgets.QWidget()
         scroll.setWidget(body)
 
-        self.grid = QtWidgets.QGridLayout(body)
+        body_layout = QtWidgets.QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(12)
+
+        if getattr(self.store, "is_demo", False):
+            demo_notice = QtWidgets.QLabel(
+                "DEMO DATA - Not actual production inspection records"
+            )
+            demo_notice.setWordWrap(True)
+            demo_notice.setStyleSheet(
+                "background:#FFF7E6;color:#92400E;"
+                "border:1px solid #FEDF89;"
+                "border-radius:8px;padding:8px;"
+                "font-weight:700;"
+            )
+            body_layout.addWidget(demo_notice)
+
+        body_layout.addWidget(self.filter_bar)
+
+        cards_holder = QtWidgets.QWidget()
+        self.grid = QtWidgets.QGridLayout(cards_holder)
+
+        body_layout.addWidget(cards_holder)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setHorizontalSpacing(14)
         self.grid.setVerticalSpacing(14)
@@ -484,20 +558,57 @@ class DashboardCardsPage(QtWidgets.QWidget):
         self.card_sku_wise = ListCard("SKU-wise Counts")
 
         # Place in grid (nice layout)
-        self.grid.addWidget(self.card_total, 0, 0)
-        self.grid.addWidget(self.card_good, 0, 1)
-        self.grid.addWidget(self.card_bad, 0, 2)
-        self.grid.addWidget(self.card_skus, 0, 3)
+        stat_cards = [
+            self.card_total,
+            self.card_good,
+            self.card_bad,
+            self.card_skus,
+            self.card_oe,
+            self.card_rep,
+            self.card_scrap,
+        ]
 
-        self.grid.addWidget(self.card_oe, 1, 0)
-        self.grid.addWidget(self.card_rep, 1, 1)
-        self.grid.addWidget(self.card_scrap, 1, 2)
-        # keep 1,3 empty to reduce clutter; or add another card later
+        list_cards = [
+            self.card_top_defects,
+            self.card_tyre_sizes,
+        ]
 
-        self.grid.addWidget(self.card_top_defects, 2, 0, 1, 2)   # span 2 columns
-        self.grid.addWidget(self.card_tyre_sizes, 2, 2, 1, 2)    # span 2 columns
+        list_grid = QtWidgets.QGridLayout()
+        list_grid.setSpacing(12)
 
-        self.grid.addWidget(self.card_sku_wise, 3, 0, 1, 4)      # full width
+        reflow_grid(self.grid, stat_cards, 1)
+        reflow_grid(list_grid, list_cards, 1)
+
+        body_layout.addLayout(list_grid)
+        body_layout.addWidget(self.card_sku_wise)
+        body_layout.addStretch(1)
+
+        self._phase2f_scroll = scroll
+        self._phase2f_cards = stat_cards
+
+        def responsive_dashboard(width):
+            columns = (
+                4 if width >= 1050 else
+                3 if width >= 790 else
+                2 if width >= 500 else 1
+            )
+
+            reflow_grid(
+                self.grid,
+                stat_cards,
+                columns
+            )
+
+            reflow_grid(
+                list_grid,
+                list_cards,
+                2 if width >= 750 else 1
+            )
+
+        bind_width(
+            scroll.viewport(),
+            responsive_dashboard
+        )
 
         # Default range
         self.dt_from, self.dt_to = default_range
@@ -549,13 +660,19 @@ class DashboardCardsPage(QtWidgets.QWidget):
             li = "".join([f"<li><b>{name}</b>: {count}</li>" for name, count in items])
             return f"<ul>{li}</ul>"
 
+        report_title = (
+            "Apollo Dashboard Report - DEMO DATA"
+            if getattr(self.store, "is_demo", False)
+            else "Apollo Dashboard Report"
+        )
+
         html = f"""
         <html>
           <head>
             <meta charset="utf-8" />
           </head>
           <body style="font-family:Segoe UI, Arial; color:#0f172a;">
-            <h2 style="margin:0;">Apollo Dashboard Report</h2>
+            <h2 style="margin:0;">{report_title}</h2>
             <p style="margin:6px 0; color:#475569;">
               Page: <b>{self.page_title}</b><br/>
               Range: <b>{self.dt_from:%Y-%m-%d %H:%M}</b> to <b>{self.dt_to:%Y-%m-%d %H:%M}</b><br/>
@@ -729,6 +846,13 @@ class ApolloDashboardCardsWidget(QtWidgets.QWidget):
         header.addStretch(1)
 
         root.addLayout(header)
+
+        bind_width(
+            self,
+            lambda width: set_stacked(
+                header, width < 420
+            )
+        )
 
         self.stack = QtWidgets.QStackedWidget()
         root.addWidget(self.stack, 1)

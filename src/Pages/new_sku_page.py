@@ -16,6 +16,17 @@ from PyQt5.QtWidgets import (  # type: ignore
     QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QProgressBar, QInputDialog,
     QPlainTextEdit, QAbstractItemView, QCheckBox
 )
+from src.UI.phase2a_ui import ScopedWheelGuard
+from src.UI.responsive_ui import (
+    ActivePageStack,
+    scrollable_page_stack,
+)
+from src.UI.phase2a_ui import (
+    bind_width,
+    set_stacked,
+    reflow_grid,
+    WheelSafeSpinBox,
+)
 
 from src.COMMON.common import load_env
 from src.COMMON.db import save_new_sku_image
@@ -210,7 +221,12 @@ class ImageViewerDialog(QDialog):
     def __init__(self, image_path: str, title: str = "Image Viewer", parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(1200, 800)
+        available = self.screen().availableGeometry()
+
+        self.resize(
+            min(1200, max(300, available.width() - 40)),
+            min(800, max(240, available.height() - 80))
+        )
         self.scale_factor = 1.0
         self._pixmap = QPixmap(image_path)
 
@@ -258,6 +274,13 @@ class ImageViewerDialog(QDialog):
         self.zoom_lbl.setStyleSheet("font: 700 11px 'Segoe UI'; color:#333;")
         toolbar.addWidget(self.zoom_lbl)
         root.addLayout(toolbar)
+
+        bind_width(
+            self,
+            lambda width: set_stacked(
+                toolbar, width < 570
+            )
+        )
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(False)
@@ -428,7 +451,7 @@ class ExistingSKUDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Load Existing SKU")
         self.setModal(True)
-        self.setMinimumWidth(660)
+        self.setMinimumWidth(360)
         self._recipes = [dict(item or {}) for item in recipes]
         self.recipe_service = recipe_service
 
@@ -459,8 +482,15 @@ class ExistingSKUDialog(QDialog):
         )
         root.addWidget(selector_label)
 
-        self.selector = QComboBox()
-        self.selector.setMinimumHeight(40)
+        self.selector = StrictWheelComboBox()
+        self.selector.setMinimumContentsLength(18)
+        self.selector.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.selector.currentTextChanged.connect(
+            self.selector.setToolTip
+        )
+        self.selector.setMinimumHeight(34)
         self.selector.setStyleSheet(
             "QComboBox { background:#ffffff; border:1px solid #d9d0e6; "
             "border-radius:10px; padding:0 12px; color:#2f2a36; } "
@@ -980,6 +1010,9 @@ class NewSKUPage(QWidget):
         self.camera_role_order = list(CAPTURE_ROLE_ORDER)
 
         self._build_ui()
+        # Protect all New SKU configuration fields from
+        # accidental mouse-wheel changes.
+        self._wheel_guard = ScopedWheelGuard(self)
         self._append_capture_console(
             "READY",
             "Capture page initialized. Select a camera profile, then start the two-set PLC capture."
@@ -2083,6 +2116,23 @@ class NewSKUPage(QWidget):
             status = self.workflow_statuses.get(key, "not_started")
             button.setText(label)
             button.setStyleSheet(self._workflow_button_style(index == active_idx, status))
+            button.ensurePolished()
+
+            # Calculate width using the actual label text.
+            text_width = button.fontMetrics().horizontalAdvance(label)
+
+            required_width = max(
+                100,
+                text_width + 36,
+                button.sizeHint().width() + 12
+            )
+
+            button.setSizePolicy(
+                QSizePolicy.Fixed,
+                QSizePolicy.Fixed
+            )
+
+            button.setFixedWidth(required_width)
             tooltip = (
                 f"Step {index + 1}: {label}\n"
                 f"Status: {status.replace('_', ' ').title()}"
@@ -2094,7 +2144,27 @@ class NewSKUPage(QWidget):
                 if reason:
                     tooltip += f"\nReason: {reason}"
             button.setToolTip(tooltip)
+        # Ensure the navigation container accommodates every tab.
+        nav_scroll = getattr(self, "_phase2b_nav_scroll", None)
 
+        if nav_scroll is not None:
+            nav_content = nav_scroll.widget()
+
+            if nav_content is not None:
+                nav_layout = nav_content.layout()
+                margins = nav_layout.contentsMargins()
+                spacing = max(0, nav_layout.spacing())
+
+                total_width = (
+                    sum(btn.width() for btn in self.tab_buttons)
+                    + spacing * max(0, len(self.tab_buttons) - 1)
+                    + margins.left()
+                    + margins.right()
+                )
+
+                nav_content.setMinimumWidth(total_width)
+                nav_layout.invalidate()
+                nav_content.updateGeometry()
         completed = sum(
             1 for status in self.workflow_statuses.values() if status == "completed"
         )
@@ -2259,7 +2329,7 @@ class NewSKUPage(QWidget):
         nav_outer.setContentsMargins(16, 8, 16, 6)
         nav_outer.setSpacing(5)
 
-        summary_row = QHBoxLayout()
+        summary_row = QGridLayout()
         summary_row.setSpacing(12)
         self.workflow_summary_sku = QLabel("SKU  •  unknown_sku")
         self.workflow_summary_sku.setObjectName("WorkflowSku")
@@ -2270,9 +2340,23 @@ class NewSKUPage(QWidget):
         self.workflow_summary_sku.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.workflow_summary_count.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.workflow_summary_status.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        summary_row.addWidget(self.workflow_summary_sku)
-        summary_row.addWidget(self.workflow_summary_count)
-        summary_row.addStretch(1)
+        for label in (
+            self.workflow_summary_sku,
+            self.workflow_summary_count,
+            self.workflow_summary_status,
+        ):
+            label.setWordWrap(True)
+            label.setSizePolicy(
+                QSizePolicy.Preferred,
+                QSizePolicy.Preferred
+            )
+
+        summary_row.addWidget(
+            self.workflow_summary_sku, 0, 0
+        )
+        summary_row.addWidget(
+            self.workflow_summary_count, 0, 1
+        )
 
         self.workflow_validate_btn = QPushButton("Validate Workflow")
         self.workflow_validate_btn.setCursor(Qt.PointingHandCursor)
@@ -2295,9 +2379,36 @@ class NewSKUPage(QWidget):
             }
         """)
         self.workflow_validate_btn.clicked.connect(self._validate_workflow)
-        summary_row.addWidget(self.workflow_validate_btn)
-        summary_row.addWidget(self.workflow_summary_status)
+        summary_row.addWidget(
+            self.workflow_validate_btn, 1, 0
+        )
+        summary_row.addWidget(
+            self.workflow_summary_status, 1, 1
+        )
         nav_outer.addLayout(summary_row)
+
+        summary_widgets = [
+            self.workflow_summary_sku,
+            self.workflow_summary_count,
+            self.workflow_validate_btn,
+            self.workflow_summary_status,
+        ]
+
+        def responsive_summary(width):
+            columns = (
+                4 if width >= 1250 else
+                2 if width >= 500 else 1
+            )
+            reflow_grid(
+                summary_row,
+                summary_widgets,
+                columns
+            )
+
+        bind_width(
+            self.workflow_nav_frame,
+            responsive_summary
+        )
 
         self.workflow_progress = QProgressBar()
         self.workflow_progress.setObjectName("WorkflowProgress")
@@ -2316,6 +2427,11 @@ class NewSKUPage(QWidget):
         workflow_nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         workflow_nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         workflow_nav_scroll.setFixedHeight(46)
+        workflow_nav_scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Fixed
+        )
+        self._phase2b_nav_scroll = workflow_nav_scroll
         workflow_nav_scroll.setStyleSheet("""
             QScrollArea {
                 background: transparent;
@@ -2370,7 +2486,8 @@ class NewSKUPage(QWidget):
         nav_outer.addWidget(workflow_nav_scroll)
         root.addWidget(self.workflow_nav_frame)
 
-        self.stack = FlexibleStackedWidget()
+        self._phase2b_layout_callbacks = []
+        self.stack = ActivePageStack()
         self.stack.setMinimumSize(0, 0)
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stack.currentChanged.connect(lambda _index: self.stack.updateGeometry())
@@ -2548,7 +2665,40 @@ class NewSKUPage(QWidget):
         # Auxiliary page: append only after the numbered workflow pages.
         self.stack.addWidget(self.retrain_page)
 
-        root.addWidget(self.stack, 1)
+        self._phase2b_stage_scroll = scrollable_page_stack(
+            self.stack
+        )
+        self._phase2b_stage_scroll.setObjectName(
+            "NewSKUStageScroll"
+        )
+
+        root.addWidget(self._phase2b_stage_scroll, 1)
+
+        def responsive_stage(width):
+            for callback in self._phase2b_layout_callbacks:
+                callback(width)
+
+            self.stack.refresh_bounds()
+
+        bind_width(
+            self._phase2b_stage_scroll.viewport(),
+            responsive_stage
+        )
+
+        def reveal_active_step(_index):
+            index = self.stack.currentIndex()
+
+            if self.stack.currentWidget() is self.retrain_page:
+                index = TAB_TRAINING
+
+            if 0 <= index < len(self.tab_buttons):
+                self._phase2b_nav_scroll.ensureWidgetVisible(
+                    self.tab_buttons[index], 8, 0
+                )
+
+        self.stack.currentChanged.connect(
+            reveal_active_step
+        )
         self._sync_workflow_sku(force=True)
         self._switch_tab(TAB_SKU_SETUP)
 
@@ -3008,7 +3158,13 @@ class NewSKUPage(QWidget):
         page_scroll = QScrollArea()
         page_scroll.setWidgetResizable(True)
         page_scroll.setFrameShape(QFrame.NoFrame)
-        page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        page_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded
+        )
+        page_scroll.setSizePolicy(
+            QSizePolicy.Ignored,
+            QSizePolicy.Ignored
+        )
         page_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         page_scroll.setStyleSheet("""
             QScrollArea {
@@ -3065,6 +3221,12 @@ class NewSKUPage(QWidget):
         form.setFormAlignment(Qt.AlignTop)
         form.setHorizontalSpacing(20)
         form.setVerticalSpacing(14)
+        form.setRowWrapPolicy(
+            QFormLayout.WrapLongRows
+        )
+        form.setFieldGrowthPolicy(
+            QFormLayout.AllNonFixedFieldsGrow
+        )
 
         sku_edit = QLineEdit()
         sku_edit.setPlaceholderText("Example: SKU_001")
@@ -3090,12 +3252,12 @@ class NewSKUPage(QWidget):
         operator_edit = QLineEdit()
         operator_edit.setPlaceholderText("Enter operator name")
 
-        recipe_number_spin = QSpinBox()
+        recipe_number_spin = WheelSafeSpinBox()
         recipe_number_spin.setMinimum(1)
         recipe_number_spin.setMaximum(9999)
         recipe_number_spin.setValue(_to_int(self.sku_meta.get("recipe_number", 1), 1))
 
-        zones_spin = QSpinBox()
+        zones_spin = WheelSafeSpinBox()
         zones_spin.setMinimum(1)
         zones_spin.setMaximum(5)
 
@@ -3157,6 +3319,7 @@ class NewSKUPage(QWidget):
 
         hint = QLabel("Note: Machine serial field is removed. Recipe will store camera and laser axis positions separately.")
         hint.setObjectName("HintText")
+        hint.setWordWrap(True)
         lay.addWidget(hint)
 
         btn_row = QHBoxLayout()
@@ -3184,6 +3347,13 @@ class NewSKUPage(QWidget):
         content_l.addStretch(1)
         page_scroll.setWidget(page_content)
         root.addWidget(page_scroll)
+
+        bind_width(
+            page_scroll.viewport(),
+            lambda width: set_stacked(
+                btn_row, width < 720
+            )
+        )
 
     def _save_sku_setup(self):
         sku_name = self.wizard_widgets["sku_name"].text().strip()
@@ -3309,7 +3479,7 @@ class NewSKUPage(QWidget):
         mode_lbl.setObjectName("SectionTitle")
         mode_row.addWidget(mode_lbl)
 
-        self.axis_entry_mode_combo = QComboBox()
+        self.axis_entry_mode_combo = StrictWheelComboBox()
         # Use stable internal mode keys instead of parsing the visible label text.
         # This prevents wording changes such as "Active PLC Recipe" from silently
         # falling back to the DB74/current-position capture path.
@@ -3326,9 +3496,19 @@ class NewSKUPage(QWidget):
             "Manual Entry From Software", "manual"
         )
         self.axis_entry_mode_combo.setFixedHeight(34)
-        self.axis_entry_mode_combo.setMinimumWidth(360)
+        self.axis_entry_mode_combo.setMinimumWidth(160)
+        self.axis_entry_mode_combo.setMinimumContentsLength(18)
+        self.axis_entry_mode_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.axis_entry_mode_combo.currentTextChanged.connect(
+            self.axis_entry_mode_combo.setToolTip
+        )
+        self.axis_entry_mode_combo.setToolTip(
+            self.axis_entry_mode_combo.currentText()
+        )
         self.axis_entry_mode_combo.currentIndexChanged.connect(self._on_axis_entry_mode_changed)
-        mode_row.addWidget(self.axis_entry_mode_combo)
+        mode_row.addWidget(self.axis_entry_mode_combo, 1)
 
         self.apply_manual_axis_btn = self._make_button("Apply Manual Targets", "primary")
         self.apply_manual_axis_btn.clicked.connect(self._apply_manual_axis_targets_from_table)
@@ -3380,7 +3560,14 @@ class NewSKUPage(QWidget):
         copy_row.addWidget(copy_lbl)
 
         self.axis_copy_source_combo = StrictWheelComboBox()
-        self.axis_copy_source_combo.setMinimumWidth(410)
+        self.axis_copy_source_combo.setMinimumWidth(160)
+        self.axis_copy_source_combo.setMinimumContentsLength(18)
+        self.axis_copy_source_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.axis_copy_source_combo.currentTextChanged.connect(
+            self.axis_copy_source_combo.setToolTip
+        )
         self.axis_copy_source_combo.setFixedHeight(34)
         self.axis_copy_source_combo.currentIndexChanged.connect(
             self._update_axis_copy_source_info
@@ -3429,6 +3616,7 @@ class NewSKUPage(QWidget):
 
         self.axis_profile_source_lbl = QLabel("Source SKU: not available")
         self.axis_profile_source_lbl.setObjectName("HintText")
+        self.axis_profile_source_lbl.setWordWrap(True)
         profile_row.addWidget(self.axis_profile_source_lbl, 1)
 
         self.axis_copy_camera_profile_cb = QCheckBox("Camera profile JSON")
@@ -3475,6 +3663,10 @@ class NewSKUPage(QWidget):
         self.axis_table.verticalHeader().setDefaultSectionSize(30)
         self.axis_table.itemSelectionChanged.connect(self._update_axis_selection_status)
         self._configure_axis_teaching_table_columns()
+        self.axis_table.setMinimumHeight(180)
+        self.axis_table.setHorizontalScrollMode(
+            QAbstractItemView.ScrollPerPixel
+        )
         lay.addWidget(self.axis_table, 1)
 
         btn_row = QHBoxLayout()
@@ -3515,6 +3707,17 @@ class NewSKUPage(QWidget):
         lay.addLayout(btn_row)
 
         root.addWidget(card)
+
+        def responsive_axis(width):
+            set_stacked(mode_row, width < 750)
+            set_stacked(active_row, width < 950)
+            set_stacked(copy_row, width < 950)
+            set_stacked(profile_row, width < 1150)
+            set_stacked(btn_row, width < 1350)
+
+        self._phase2b_layout_callbacks.append(
+            responsive_axis
+        )
 
     def _configure_axis_teaching_table_columns(self) -> None:
         """Keep internal target metadata available while showing a compact operator table.
@@ -5358,7 +5561,8 @@ class NewSKUPage(QWidget):
         self.capture_workflow_sku_lbl = QLabel(_safe_name(self._get_sku_name()))
         self.capture_workflow_sku_lbl.setObjectName("StatusPill")
         self.capture_workflow_sku_lbl.setMinimumWidth(130)
-        self.capture_workflow_sku_lbl.setMaximumWidth(190)
+        self.capture_workflow_sku_lbl.setMaximumWidth(16777215)
+        self.capture_workflow_sku_lbl.setWordWrap(True)
         profile_fields.addWidget(self.capture_workflow_sku_lbl)
 
         divider = QFrame()
@@ -5375,7 +5579,14 @@ class NewSKUPage(QWidget):
 
         self.capture_profile_combo = StrictWheelComboBox()
         self.capture_profile_combo.setEditable(False)
-        self.capture_profile_combo.setMinimumWidth(260)
+        self.capture_profile_combo.setMinimumWidth(120)
+        self.capture_profile_combo.setMinimumContentsLength(14)
+        self.capture_profile_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.capture_profile_combo.currentTextChanged.connect(
+            self.capture_profile_combo.setToolTip
+        )
         self.capture_profile_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.capture_profile_combo.currentTextChanged.connect(
             lambda _text: self._update_capture_profile_status()
@@ -5410,49 +5621,20 @@ class NewSKUPage(QWidget):
         preview_header.addStretch(1)
         preview_hint = QLabel("Compressed thumbnails  •  click any image for full-resolution zoom")
         preview_hint.setObjectName("HintText")
+        preview_hint.setWordWrap(True)
         preview_header.addWidget(preview_hint)
         main_l.addLayout(preview_header)
-
-        preview_scroll = QScrollArea()
-        preview_scroll.setWidgetResizable(True)
-        preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        preview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        preview_scroll.setMinimumHeight(328)
-        preview_scroll.setMaximumHeight(350)
-        preview_scroll.setFrameShape(QFrame.NoFrame)
-        preview_scroll.setStyleSheet("""
-            QScrollArea {
-                background:transparent;
-                border:none;
-            }
-            QScrollArea > QWidget > QWidget {
-                background:transparent;
-            }
-            QScrollBar:horizontal {
-                background:#f2edf6;
-                height:8px;
-                border-radius:4px;
-                margin:1px 0;
-            }
-            QScrollBar::handle:horizontal {
-                background:#bba4cb;
-                border-radius:4px;
-                min-width:36px;
-            }
-            QScrollBar::handle:horizontal:hover { background:#8b5aaa; }
-            QScrollBar::add-line:horizontal,
-            QScrollBar::sub-line:horizontal { width:0; }
-        """)
 
         preview_wrap = QWidget()
         preview_grid = QGridLayout(preview_wrap)
         preview_grid.setHorizontalSpacing(10)
-        preview_grid.setVerticalSpacing(0)
+        preview_grid.setVerticalSpacing(10)
         preview_grid.setContentsMargins(0, 0, 0, 8)
 
         self.calibration_img_labels = []
         self.reference_img_labels = []
         self.img_labels = self.reference_img_labels
+        preview_cards = []
 
         for i, label_name in enumerate(self.labels):
             card = QFrame()
@@ -5516,13 +5698,11 @@ class NewSKUPage(QWidget):
 
             self.calibration_img_labels.append(calibration_img)
             self.reference_img_labels.append(reference_img)
-            preview_grid.addWidget(card, 0, i)
+            preview_cards.append(card)
+            preview_grid.addWidget(card, i, 0)
 
-        for col in range(len(self.labels)):
-            preview_grid.setColumnStretch(col, 1)
-        preview_wrap.setMinimumWidth(len(self.labels) * 240)
-        preview_scroll.setWidget(preview_wrap)
-        main_l.addWidget(preview_scroll)
+        preview_grid.setColumnStretch(0, 1)
+        main_l.addWidget(preview_wrap)
 
         # --------------------------------------------------------------
         # Actions + status
@@ -5590,6 +5770,7 @@ class NewSKUPage(QWidget):
 
         console_hint = QLabel("Profile • PLC capture stages • save completion • errors")
         console_hint.setObjectName("HintText")
+        console_hint.setWordWrap(True)
         console_header.addWidget(console_hint)
         console_header.addStretch(1)
 
@@ -5617,7 +5798,7 @@ class NewSKUPage(QWidget):
         self.capture_console.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.capture_console.document().setMaximumBlockCount(500)
         self.capture_console.setMinimumHeight(84)
-        self.capture_console.setMaximumHeight(104)
+        self.capture_console.setMaximumHeight(160)
         self.capture_console.setStyleSheet("""
             QPlainTextEdit {
                 background:#17131b;
@@ -5650,6 +5831,34 @@ class NewSKUPage(QWidget):
         main_l.addWidget(console_card)
 
         root.addWidget(main_card, 1)
+
+        def responsive_capture(width):
+            columns = (
+                5 if width >= 1450 else
+                3 if width >= 900 else
+                2 if width >= 620 else 1
+            )
+
+            reflow_grid(
+                preview_grid,
+                preview_cards,
+                columns
+            )
+
+            compact = width < 850
+
+            set_stacked(header_row, width < 650)
+            set_stacked(profile_fields, compact)
+            divider.setVisible(not compact)
+
+            set_stacked(preview_header, width < 700)
+            set_stacked(bottom_row, width < 1150)
+            set_stacked(action_l, width < 750)
+            set_stacked(console_header, width < 850)
+
+        self._phase2b_layout_callbacks.append(
+            responsive_capture
+        )
         self._update_capture_plan_labels()
 
     def _set_controls_enabled(self, enabled: bool):
@@ -5901,7 +6110,7 @@ class NewSKUPage(QWidget):
         self.recipe_summary_lbl.setObjectName("InfoBox")
         self.recipe_summary_lbl.setWordWrap(True)
         self.recipe_summary_lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.recipe_summary_lbl.setMinimumHeight(420)
+        self.recipe_summary_lbl.setMinimumHeight(180)
         lay.addWidget(self.recipe_summary_lbl, 1)
 
         btn_row = QHBoxLayout()
@@ -5923,6 +6132,12 @@ class NewSKUPage(QWidget):
         lay.addLayout(btn_row)
 
         root.addWidget(card)
+
+        self._phase2b_layout_callbacks.append(
+            lambda width: set_stacked(
+                btn_row, width < 480
+            )
+        )
 
     def _collect_camera_config_links(self) -> dict:
         sku_name = str(self._get_sku_name() or "").strip()
