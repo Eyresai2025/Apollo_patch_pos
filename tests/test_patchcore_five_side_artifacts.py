@@ -31,7 +31,20 @@ class FiveSideArtifactLayoutTests(unittest.TestCase):
             folder = self.media / "template_extractor" / self.sku / side
             folder.mkdir(parents=True)
             (folder / f"{self.sku}_{side}_template.png").write_bytes(b"template")
+	        # Fast R recipe fixtures for artifact path validation.
+        for side in ("sidewall1", "sidewall2"):
+            folder = self.media / "R_Recipe" / self.sku / side
+            folder.mkdir(parents=True, exist_ok=True)
 
+            recipe_path = folder / f"{self.sku}_{side}_fast_recipe.json"
+
+            recipe_path.write_text(
+                json.dumps({
+                    "sku": self.sku,
+                    "role": side,
+                }),
+                encoding="utf-8",
+            )
         for side in ("innerwall", "tread", "bead"):
             folder = self.media / "offset_calibration" / self.sku / side
             folder.mkdir(parents=True)
