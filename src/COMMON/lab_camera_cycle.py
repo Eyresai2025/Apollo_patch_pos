@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -311,7 +311,11 @@ class LabCameraConfig:
         return any(side in OFFSET_SIDES for side in self.active_sides)
 
 
-def read_lab_camera_config(media_root: Optional[str | Path] = None) -> LabCameraConfig:
+def read_lab_camera_config(
+    media_root: Optional[str | Path] = None,
+    *,
+    selected_sides: Optional[Iterable[str]] = None,
+) -> LabCameraConfig:
     env = load_env_file()
     env.update(read_saved_lab_camera_settings(media_root))
     # APOLLO_RUNTIME_ROOT is authoritative for LabCapture, LabOutput, and SKU
@@ -322,8 +326,37 @@ def read_lab_camera_config(media_root: Optional[str | Path] = None) -> LabCamera
     else:
         root = Path(media_root).resolve() if media_root else _default_media_root().resolve()
 
-    active_sides = _split_sides(_env_str(env, "LAB_ACTIVE_SIDES", "sidewall1,tread"))
+    if selected_sides is None:
+        active_sides = _split_sides(
+            _env_str(env, "LAB_ACTIVE_SIDES", "sidewall1,tread")
+        )
+    else:
+        raw = (
+            selected_sides
+            if isinstance(selected_sides, str)
+            else ",".join(selected_sides)
+        )
+
+        active_sides = _split_sides(raw, default=())
+
+        if not active_sides:
+            raise ValueError("Select at least one inspection side")
     r_source = _env_str(env, "PATCHCORE_R_SOURCE_SIDE", "sidewall1").strip().lower() or "sidewall1"
+
+    if selected_sides is not None:
+        if any(side in OFFSET_SIDES for side in active_sides):
+            if r_source not in ("sidewall1", "sidewall2"):
+                raise ValueError(
+                    f"Invalid R-anchor side: {r_source}"
+                )
+
+            if r_source not in active_sides:
+                raise ValueError(
+                    f"Selected offset sides require the configured "
+                    f"R-anchor: {r_source}. "
+                    f"Please select {r_source} as well."
+                )
+
     if any(side in OFFSET_SIDES for side in active_sides) and r_source not in active_sides and not any(s in active_sides for s in ("sidewall1", "sidewall2")):
         raise ValueError(
             f"LAB_ACTIVE_SIDES contains offset side(s) {sorted(set(active_sides) & OFFSET_SIDES)}, "
@@ -504,11 +537,54 @@ def _resolve_existing_lab_images(capture_dir: Path, cfg: LabCameraConfig) -> tup
     return image_map, cycle_id, date_folder, metadata, True
 
 
+
+def scan_existing_lab_sides(
+    capture_dir,
+    media_root=None,
+):
+    """Inspect filenames and metadata without starting cameras or AI."""
+
+    folder = Path(capture_dir).resolve()
+
+    if not folder.is_dir():
+        raise NotADirectoryError(
+            f"Capture folder does not exist: {folder}"
+        )
+
+    base = read_lab_camera_config(
+        media_root,
+        selected_sides=("sidewall1",),
+    )
+
+    available = {}
+    errors = {}
+
+    for side in ALL_SIDES:
+        try:
+            side_config = replace(
+                base,
+                active_sides=[side],
+            )
+
+            image_map, *_ = _resolve_existing_lab_images(
+                folder,
+                side_config,
+            )
+
+            available[side] = image_map[side]
+
+        except (FileNotFoundError, ValueError) as exc:
+            errors[side] = str(exc)
+
+    return available, errors
+
+
 def run_lab_camera_cycle(
     media_root: Optional[str | Path] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
     inference_method: str = "patchcore",
     existing_capture_dir: Optional[str | Path] = None,
+    selected_sides: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Run one lab camera software-trigger AI cycle.
 
@@ -518,7 +594,10 @@ def run_lab_camera_cycle(
     It does not wait for PLC, does not send result to PLC, and does not write
     into production cycle folders.
     """
-    cfg = read_lab_camera_config(media_root)
+    cfg = read_lab_camera_config(
+        media_root,
+        selected_sides=selected_sides,
+    )
     if not cfg.enabled:
         raise RuntimeError('LAB_CAMERA_MODE_ENABLED is False')
     method = str(inference_method).strip().lower()
@@ -527,6 +606,24 @@ def run_lab_camera_cycle(
 
     env = load_env_file()
     env.update(read_saved_lab_camera_settings(media_root))
+    if not existing_capture_dir and selected_sides is not None:
+        camera_sides = _split_sides(
+            _env_str(env, "LAB_ACTIVE_SIDES", "sidewall1,tread")
+        )
+
+        unavailable = set(cfg.active_sides) - set(camera_sides)
+
+        if unavailable:
+            raise ValueError(
+                "Selected camera roles are not enabled: "
+                + ", ".join(sorted(unavailable))
+            )
+
+    _log(
+        progress_callback,
+        "Inspection sides: " + ", ".join(cfg.active_sides),
+    )
+
     manual_capture = False
     if existing_capture_dir:
         capture_dir = Path(existing_capture_dir).resolve()
@@ -540,9 +637,28 @@ def run_lab_camera_cycle(
         capture_dir.mkdir(parents=True, exist_ok=True)
         image_map = {}
 
+    if existing_capture_dir and selected_sides is not None:
+        source_cycle_id = cycle_id
+
+        cycle_id = "Cycle_" + datetime.now().strftime(
+            "%Y%m%d_%H%M%S_%f"
+        )
+
+        date_folder = _today()
+
+        metadata = dict(
+            metadata,
+            source_cycle_id=source_cycle_id,
+            cycle_id=cycle_id,
+            active_sides=list(image_map),
+            image_map=dict(image_map),
+        )
+
     output_dir = cfg.output_root / cfg.sku_name / date_folder / cycle_id
     output_dir.mkdir(parents=True,exist_ok=True)
-    if manual_capture:
+    if manual_capture or (
+        existing_capture_dir and selected_sides is not None
+    ):
         # Do not create metadata next to or change the operator's source images.
         (output_dir / 'lab_capture_metadata.json').write_text(
             json.dumps(metadata, indent=2), encoding='utf-8'
@@ -553,7 +669,7 @@ def run_lab_camera_cycle(
 
     if not existing_capture_dir:
         import src.camera.HARDWARE_TRIGGER as HT
-        old_env = {}
+        old_env = dict(getattr(HT, "_ENV", {}) or {})
         old_trigger_mode = getattr(HT,'TRIGGER_MODE','plc_software')
         manager = None
         try:

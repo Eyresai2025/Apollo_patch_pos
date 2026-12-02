@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 
 from src.COMMON.lab_camera_cycle import (read_lab_camera_config, run_lab_camera_cycle,
     load_env_file, read_saved_lab_camera_settings, save_lab_camera_settings,
-    SIDE_ENV_NAMES, ALL_SIDES)
+    SIDE_ENV_NAMES, ALL_SIDES, scan_existing_lab_sides)
 
 
 class LabCameraWorker(QThread):
@@ -44,10 +44,21 @@ class LabCameraWorker(QThread):
     finished_ok = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, media_root: Optional[str] = None, method='patchcore', capture_dir=None, parent=None):
+    def __init__(
+        self,
+        media_root=None,
+        method="patchcore",
+        capture_dir=None,
+        parent=None,
+        selected_sides=None,
+    ):
         super().__init__(parent)
         self.method = method
         self.capture_dir = capture_dir
+        self.selected_sides = (
+            tuple(selected_sides)
+            if selected_sides is not None else None
+        )
         self.media_root = media_root
 
     def run(self):
@@ -57,6 +68,7 @@ class LabCameraWorker(QThread):
                 progress_callback=self.log_message.emit,
                 inference_method=self.method,
                 existing_capture_dir=self.capture_dir,
+                selected_sides=self.selected_sides,
             )
             self.finished_ok.emit(result)
         except Exception as exc:
@@ -95,8 +107,17 @@ class LabCameraModeTab(QWidget):
         self.media_path = media_path
         self.worker: Optional[LabCameraWorker] = None
         self.result: Dict[str, Any] = {}
+        self._side_context = None
+        self._available_sides = set()
+        self.inspection_checks = {}
         self._build_ui()
         self._load_camera_settings()
+
+        for controls in self.camera_controls.values():
+            controls["enabled"].toggled.connect(
+                lambda _: self._sync_inspection_sides()
+            )
+
         self.refresh_config()
 
     def _build_ui(self):
@@ -163,7 +184,7 @@ class LabCameraModeTab(QWidget):
             ("Mode", self.mode_value),
             ("SKU", self.sku_value),
             ("Tyre", self.tyre_value),
-            ("Active Sides", self.sides_value),
+            ("Inspection Sides", self.sides_value),
             ("Capture Root", self.capture_value),
             ("Output Root", self.output_value),
             ("Status", self.status_value),
@@ -384,7 +405,7 @@ class LabCameraModeTab(QWidget):
         camera_buttons.addWidget(note, 1)
         camera_buttons.addStretch()
         cam_layout.addLayout(camera_buttons)
-        root.addWidget(camera_card)
+        self._camera_panel = camera_card
 
         capture_label = _small_label("Saved capture folder")
         settings_layout.addWidget(capture_label)
@@ -419,7 +440,94 @@ class LabCameraModeTab(QWidget):
         browse_row.addWidget(self.browse_capture_btn)
         settings_layout.addLayout(browse_row)
         self.source_combo.currentIndexChanged.connect(self._update_capture_controls)
+
+        # Independent per-run inspection selection.
+        side_title = QLabel("INSPECTION SIDES")
+        side_title.setStyleSheet(
+            "color:#571C86; font:800 12px 'Segoe UI';"
+            "background:transparent; border:none;"
+        )
+        settings_layout.addWidget(side_title)
+
+        side_actions = QHBoxLayout()
+
+        self.select_all_btn = QPushButton("Select All Available")
+        self.clear_sides_btn = QPushButton("Clear")
+        self.detect_sides_btn = QPushButton("Detect Available")
+
+        for button in (
+            self.select_all_btn,
+            self.clear_sides_btn,
+            self.detect_sides_btn,
+        ):
+            button.setMinimumHeight(32)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                "QPushButton {background:white;color:#571C86;"
+                "border:1px solid #BFA8D8;border-radius:6px;"
+                "padding:5px 10px;font:600 11px 'Segoe UI';}"
+                "QPushButton:hover {background:#F2E8FB;}"
+                "QPushButton:disabled {color:#98A2B3;}"
+            )
+            side_actions.addWidget(button)
+
+        side_actions.addStretch()
+        settings_layout.addLayout(side_actions)
+
+        side_grid = QGridLayout()
+        side_grid.setHorizontalSpacing(12)
+        side_grid.setVerticalSpacing(10)
+
+        labels = {
+            "sidewall1": "Sidewall 1",
+            "sidewall2": "Sidewall 2",
+            "innerwall": "Innerwall",
+            "tread": "Tread",
+            "bead": "Bead",
+        }
+
+        for side in ALL_SIDES:
+            check = QCheckBox(labels[side])
+            check.setStyleSheet(
+                "QCheckBox {color:#344054;"
+                "font:600 11px 'Segoe UI';spacing:7px;}"
+                "QCheckBox:disabled {color:#98A2B3;}"
+            )
+            check.toggled.connect(
+                self._update_inspection_summary
+            )
+            self.inspection_checks[side] = check
+
+        side_widgets = list(self.inspection_checks.values())
+        reflow_grid(side_grid, side_widgets, 2)
+        settings_layout.addLayout(side_grid)
+
+        self.side_hint = QLabel()
+        self.side_hint.setWordWrap(True)
+        self.side_hint.setStyleSheet(
+            "color:#667085;font:500 11px 'Segoe UI';"
+            "background:transparent;border:none;"
+        )
+        settings_layout.addWidget(self.side_hint)
+
+        self.select_all_btn.clicked.connect(
+            lambda: self._select_available_sides(True)
+        )
+        self.clear_sides_btn.clicked.connect(
+            lambda: self._select_available_sides(False)
+        )
+        self.detect_sides_btn.clicked.connect(
+            lambda: self._sync_inspection_sides(reset=True)
+        )
+
+        self.capture_dir_edit.editingFinished.connect(
+            self._sync_inspection_sides
+        )
+
+        self._settings_panel = settings
+
         root.addWidget(settings)
+        root.addWidget(camera_card)
 
         note = QLabel(
             "Use this only for lab testing with cameras. The button click itself captures the rotating tyre; "
@@ -513,6 +621,13 @@ class LabCameraModeTab(QWidget):
             set_stacked(h, width < 650)
             set_stacked(settings_header, width < 650)
             set_stacked(selector_row, width < 700)
+            set_stacked(side_actions, width < 600)
+            reflow_grid(
+                side_grid,
+                side_widgets,
+                5 if width >= 900 else
+                3 if width >= 550 else 2,
+            )
             set_stacked(cam_heading, width < 650)
             set_stacked(camera_buttons, width < 650)
             set_stacked(browse_row, width < 500)
@@ -528,16 +643,134 @@ class LabCameraModeTab(QWidget):
 
 
     def _update_capture_controls(self):
-        enabled = self.source_combo.currentData() == 'existing'
-        self.capture_dir_edit.setEnabled(enabled)
-        self.browse_capture_btn.setEnabled(enabled)
-        self.start_btn.setText('Run Existing Capture' if enabled else 'Capture / Run Selected AI')
+        existing = (
+            self.source_combo.currentData() == "existing"
+        )
+
+        self.capture_dir_edit.setEnabled(existing)
+        self.browse_capture_btn.setEnabled(existing)
+
+        self.start_btn.setText(
+            "Run Existing Capture"
+            if existing else "Capture / Run Selected AI"
+        )
+
+        self._sync_inspection_sides()
+
+
+    def _selected_inspection_sides(self):
+        return [
+            side for side in ALL_SIDES
+            if self.inspection_checks[side].isEnabled()
+            and self.inspection_checks[side].isChecked()
+        ]
+
+    def _update_inspection_summary(self, *_):
+        selected = self._selected_inspection_sides()
+
+        self.sides_value.setText(
+            ", ".join(selected) if selected else "None selected"
+        )
+
+    def _select_available_sides(self, checked):
+        for side, widget in self.inspection_checks.items():
+            widget.setChecked(
+                checked and side in self._available_sides
+            )
+
+        self._update_inspection_summary()
+
+    def _sync_inspection_sides(self, reset=False):
+        existing = (
+            self.source_combo.currentData() == "existing"
+        )
+
+        folder = self.capture_dir_edit.text().strip()
+
+        context = (
+            "existing", folder
+        ) if existing else ("camera", "")
+
+        available = {}
+        errors = {}
+
+        if existing:
+            if folder:
+                try:
+                    available, errors = scan_existing_lab_sides(
+                        folder,
+                        self.media_path,
+                    )
+                except Exception as exc:
+                    errors = {
+                        side: str(exc) for side in ALL_SIDES
+                    }
+        else:
+            available = {
+                side: "Enabled lab camera"
+                for side, controls in self.camera_controls.items()
+                if controls["enabled"].isChecked()
+            }
+
+        available_set = set(available)
+
+        reset = reset or context != self._side_context
+
+        for side, widget in self.inspection_checks.items():
+            previous = widget.isChecked()
+
+            should_check = (
+                side in available_set
+                and (
+                    reset
+                    or previous
+                    or side not in self._available_sides
+                )
+            )
+
+            blocked = widget.blockSignals(True)
+
+            widget.setEnabled(side in available_set)
+            widget.setChecked(should_check)
+
+            widget.setToolTip(
+                str(available.get(side)
+                    or errors.get(side)
+                    or "Side not available")
+            )
+
+            widget.blockSignals(blocked)
+
+        self._side_context = context
+        self._available_sides = available_set
+
+        if existing and not folder:
+            hint = "Choose a saved capture folder first."
+        elif not available_set:
+            hint = (
+                "No valid sides available. "
+                "Hover over a disabled side for details."
+            )
+        else:
+            hint = (
+                f"{len(available_set)} of 5 sides available. "
+                "Select the required inspection sides. "
+                "Offset sides require the configured R-anchor."
+            )
+
+        self.side_hint.setText(hint)
+        self._update_inspection_summary()
+
+    def _set_inspection_controls_enabled(self, enabled):
+        self._settings_panel.setEnabled(enabled)
+        self._camera_panel.setEnabled(enabled)
 
     def browse_capture(self):
         directory = QFileDialog.getExistingDirectory(self, 'Select Saved LabCapture Cycle',
                                                       str(Path(self.media_path or Path.cwd())))
         if directory:
             self.capture_dir_edit.setText(directory)
+            self._sync_inspection_sides()
 
     def append_log(self, text: str):
         self.log_box.appendPlainText(text)
@@ -584,11 +817,18 @@ class LabCameraModeTab(QWidget):
 
     def refresh_config(self):
         try:
-            cfg = read_lab_camera_config(self.media_path)
+            self._sync_inspection_sides()
+
+            # Load display metadata independently of selection.
+            # Actual selected sides are validated before execution.
+            cfg = read_lab_camera_config(
+                self.media_path,
+                selected_sides=("sidewall1",),
+            )
             self.mode_value.setText("camera_software")
             self.sku_value.setText(cfg.sku_name)
             self.tyre_value.setText(cfg.tyre_name)
-            self.sides_value.setText(", ".join(cfg.active_sides))
+            self._update_inspection_summary()
             self.capture_value.setText(str(cfg.capture_root))
             self.output_value.setText(str(cfg.output_root))
             self.status_value.setText("READY" if cfg.enabled else "DISABLED")
@@ -600,39 +840,92 @@ class LabCameraModeTab(QWidget):
 
     def start_lab_cycle(self):
         if self.worker is not None and self.worker.isRunning():
-            QMessageBox.warning(self, "Lab Camera Cycle", "Lab cycle is already running.")
+            QMessageBox.warning(
+                self,
+                "Lab Camera Cycle",
+                "Lab cycle is already running.",
+            )
             return
 
-        if self.source_combo.currentData() == 'camera' and not self.save_camera_settings():
+        self._sync_inspection_sides()
+
+        existing = (
+            self.source_combo.currentData() == "existing"
+        )
+
+        capture_dir = (
+            self.capture_dir_edit.text().strip()
+            if existing else None
+        )
+
+        selected = self._selected_inspection_sides()
+
+        try:
+            if existing and not capture_dir:
+                raise ValueError(
+                    "Choose a saved capture folder first."
+                )
+
+            if not selected:
+                raise ValueError(
+                    "Select at least one available inspection side."
+                )
+
+            cfg = read_lab_camera_config(
+                self.media_path,
+                selected_sides=selected,
+            )
+
+            if not cfg.enabled:
+                raise ValueError("Lab Camera AI is disabled.")
+
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Inspection Side Validation",
+                str(exc),
+            )
             return
-        self.refresh_config()
+
+        if not existing and not self.save_camera_settings():
+            return
+
         self.log_box.clear()
         self.status_value.setText("RUNNING")
         self.start_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
         self.open_output_btn.setEnabled(False)
+        self._set_inspection_controls_enabled(False)
 
-        existing = self.source_combo.currentData() == 'existing'
-        capture_dir = self.capture_dir_edit.text().strip() if existing else None
-        if existing and not capture_dir:
-            self.status_value.setText('READY')
-            self.start_btn.setEnabled(True)
-            self.refresh_btn.setEnabled(True)
-            QMessageBox.warning(self,'Lab Capture','Choose an existing LabCapture cycle folder first.')
-            return
-        self.append_log(f"Selected method: {self.method_combo.currentText()}")
-        self.worker = LabCameraWorker(media_root=self.media_path,
-                                      method=self.method_combo.currentData(),
-                                      capture_dir=capture_dir, parent=self)
+        self.append_log(
+            "Selected method: "
+            + self.method_combo.currentText()
+        )
+
+        self.append_log(
+            "Selected inspection sides: "
+            + ", ".join(selected)
+        )
+
+        self.worker = LabCameraWorker(
+            media_root=self.media_path,
+            method=self.method_combo.currentData(),
+            capture_dir=capture_dir,
+            parent=self,
+            selected_sides=selected,
+        )
+
         self.worker.log_message.connect(self.append_log)
         self.worker.finished_ok.connect(self._cycle_finished_ok)
         self.worker.failed.connect(self._cycle_failed)
+
         self.worker.start()
 
     def _cycle_finished_ok(self, result: dict):
         self.result = result or {}
         final_label = str(self.result.get("final_label", "-")).upper()
         self.status_value.setText(f"COMPLETED - {final_label}")
+        self._set_inspection_controls_enabled(True)
         self.start_btn.setEnabled(True)
         self.refresh_btn.setEnabled(True)
         self.open_output_btn.setEnabled(True)
@@ -642,6 +935,7 @@ class LabCameraModeTab(QWidget):
 
     def _cycle_failed(self, error: str):
         self.status_value.setText("FAILED")
+        self._set_inspection_controls_enabled(True)
         self.start_btn.setEnabled(True)
         self.refresh_btn.setEnabled(True)
         self.open_output_btn.setEnabled(bool(self.result.get("output_dir")))
