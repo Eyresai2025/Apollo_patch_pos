@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pymongo.errors import ServerSelectionTimeoutError
+from psycopg import OperationalError
 
 from src.COMMON.config import get_config
 from src.COMMON.inspection_outbox import (
@@ -14,18 +14,10 @@ from src.COMMON.inspection_outbox import (
     OUTBOX_SYNCED,
     build_outbox_payload,
 )
-from src.COMMON.inspection_repository import InspectionRepository
+from tests.inspection_postgres_test_support import make_repository
 from src.COMMON.inspection_sync_service import InspectionSyncService
 
 
-class FailingCollection:
-    name = "TYRE DETAILS"
-
-    def aggregate(self, pipeline):
-        return []
-
-    def list_indexes(self):
-        raise ServerSelectionTimeoutError("MongoDB unavailable for test")
 
 
 class SuccessfulRepository:
@@ -49,7 +41,7 @@ class SuccessfulRepository:
 class FailingRepository(SuccessfulRepository):
     def save_cycle(self, result, **kwargs):
         self.calls.append((result, kwargs))
-        raise ServerSelectionTimeoutError("still offline")
+        raise OperationalError("still offline")
 
 
 class InspectionOutboxV3Tests(unittest.TestCase):
@@ -124,19 +116,57 @@ class InspectionOutboxV3Tests(unittest.TestCase):
             self.assertEqual(record["retry_count"], 1)
             self.assertIn("still offline", record["last_error"])
 
-    def test_repository_queues_when_mongodb_is_unavailable(self):
+    def test_repository_queues_when_postgres_is_unavailable(self):
         with tempfile.TemporaryDirectory() as td:
             outbox = self.make_outbox(td)
-            repository = InspectionRepository(FailingCollection(), outbox=outbox)
+
+            repository, manager = make_repository(
+                outbox=outbox,
+            )
+
+            manager.fetch_one.side_effect = OperationalError(
+                "PostgreSQL unavailable for test"
+            )
+
             response = repository.save_cycle(
                 self.sample(),
                 operator={"username": "operator01"},
                 lifecycle_status="COMPLETED",
                 store_images=False,
             )
+
             self.assertTrue(response["success"])
-            self.assertEqual(response["status"], "OFFLINE_QUEUED")
-            self.assertEqual(outbox.pending_count(), 1)
+
+            self.assertEqual(
+                response["status"],
+                "OFFLINE_QUEUED",
+            )
+
+            self.assertEqual(
+                outbox.pending_count(),
+                1,
+            )
+
+            record = outbox.get_record(
+                "SKU_001:20260624:Cycle_25"
+            )
+
+            self.assertEqual(
+                record["status"],
+                OUTBOX_PENDING,
+            )
+
+            self.assertEqual(
+                record["payload"]["operator"]["username"],
+                "operator01",
+            )
+
+            self.assertEqual(
+                record["lifecycle_status"],
+                "COMPLETED",
+            )
+
+            manager.connection.assert_not_called()
 
     def test_stale_syncing_record_is_recovered(self):
         with tempfile.TemporaryDirectory() as td:
