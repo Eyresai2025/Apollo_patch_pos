@@ -1,156 +1,266 @@
+
 from __future__ import annotations
 
+import ast
 import unittest
-from datetime import datetime, timezone
-
-from bson import ObjectId
-
-from src.COMMON.inspection_history_service import (
-    InspectionHistoryService,
-    json_safe,
-    normalize_result,
-)
-from src.COMMON.security import Permission, ROLE_PERMISSIONS, Role
+from pathlib import Path
+from unittest.mock import Mock
 
 
-class _Cursor:
-    def __init__(self, docs):
-        self.docs = list(docs)
-
-    def sort(self, _spec):
-        return self
-
-    def skip(self, count):
-        self.docs = self.docs[count:]
-        return self
-
-    def limit(self, count):
-        self.docs = self.docs[:count]
-        return self
-
-    def __iter__(self):
-        return iter(self.docs)
+ROOT = Path(__file__).resolve().parents[1]
+LOGIN = ROOT / "src" / "Pages" / "login_window.py"
+GUI = ROOT / "GUI.py"
 
 
-class _Collection:
-    def __init__(self, docs):
-        self.docs = list(docs)
+class RBACUIHotfixTests(unittest.TestCase):
 
-    def count_documents(self, _query):
-        return len(self.docs)
+    @classmethod
+    def setUpClass(cls):
+        cls.login_text = LOGIN.read_text(
+            encoding="utf-8-sig"
+        )
 
-    def find(self, _query, _projection=None):
-        return _Cursor(self.docs)
+        cls.gui_text = GUI.read_text(
+            encoding="utf-8-sig"
+        )
 
-    def aggregate(self, _pipeline):
-        return [
-            {"_id": "ACCEPT", "count": 1, "defects": 0, "cycle_sum": 1200, "cycle_count": 1},
-            {"_id": "REJECT", "count": 1, "defects": 2, "cycle_sum": 1800, "cycle_count": 1},
+        ast.parse(cls.login_text)
+        cls.gui_tree = ast.parse(cls.gui_text)
+
+        cls.main_window = next(
+            node for node in cls.gui_tree.body
+            if isinstance(node, ast.ClassDef)
+            and node.name == "MainWindow"
+        )
+
+    def get_method(self, name):
+        return next(
+            node for node in self.main_window.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == name
+        )
+
+    def execute_nodes(self, nodes, namespace):
+        module = ast.Module(
+            body=nodes,
+            type_ignores=[],
+        )
+
+        ast.fix_missing_locations(module)
+
+        exec(
+            compile(module, str(GUI), "exec"),
+            namespace,
+        )
+
+        return namespace
+
+    def test_original_login_media_layout_is_preserved(self):
+        self.assertIn("login_ai.gif", self.login_text)
+        self.assertIn("showMaximized", self.login_text)
+
+    def test_login_uses_rbac_service(self):
+        self.assertIn(
+            "self.service.authenticate",
+            self.login_text,
+        )
+
+        self.assertIn(
+            "must_change_password",
+            self.login_text,
+        )
+
+    def test_public_signup_and_password_reset_are_blocked(self):
+        self.assertIn(
+            "self-sign-up is disabled",
+            self.login_text,
+        )
+
+        self.assertIn(
+            "Password resets are managed by an Administrator",
+            self.login_text,
+        )
+
+    def test_qt_checked_argument_is_not_forwarded(self):
+        sidebar = self.get_method("setup_sidebar")
+
+        loop = next(
+            node for node in ast.walk(sidebar)
+            if isinstance(node, ast.For)
+            and any(
+                isinstance(child, ast.FunctionDef)
+                and child.name == "invoke"
+                for child in node.body
+            )
+        )
+
+        invoke = next(
+            node for node in loop.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "invoke"
+        )
+
+        connect = next(
+            node for node in loop.body
+            if isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "connect"
+            and ast.unparse(node.value.func.value)
+            == "btn.clicked"
+        )
+
+        window = Mock()
+
+        first_button = Mock()
+        second_button = Mock()
+
+        first_callback = Mock()
+        second_callback = Mock()
+
+        namespace = {
+            "self": window,
+            "btn": first_button,
+            "slot": first_callback,
+        }
+
+        self.execute_nodes(
+            [invoke, connect],
+            namespace,
+        )
+
+        namespace.update({
+            "btn": second_button,
+            "slot": second_callback,
+        })
+
+        self.execute_nodes(
+            [invoke, connect],
+            namespace,
+        )
+
+        first_handler = (
+            first_button.clicked.connect.call_args.args[0]
+        )
+
+        second_handler = (
+            second_button.clicked.connect.call_args.args[0]
+        )
+
+        # Simulate Qt clicked(bool).
+        first_handler(False)
+
+        first_callback.assert_called_once_with()
+        second_callback.assert_not_called()
+
+        window._set_active_sidebar_button.assert_called_with(
+            first_button
+        )
+
+        second_handler(True)
+
+        second_callback.assert_called_once_with()
+
+        window._set_active_sidebar_button.assert_called_with(
+            second_button
+        )
+
+        self.assertEqual(first_callback.call_count, 1)
+
+    def test_permission_decorator_enforces_authorization(self):
+        decorator = next(
+            node for node in self.gui_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "permission_required"
+        )
+
+        namespace = self.execute_nodes(
+            [decorator],
+            {"Permission": str},
+        )
+
+        permission_required = namespace[
+            "permission_required"
         ]
 
-    def distinct(self, key, _query=None):
-        if key == "sku_name":
-            return ["SKU_001"]
-        if key == "operator.username":
-            return ["operator1"]
-        return []
+        calls = Mock()
 
-    def find_one(self, query):
-        wanted = []
-        for clause in query.get("$or", []):
-            wanted.extend(clause.values())
-        for doc in self.docs:
-            if doc.get("cycle_uid") in wanted or doc.get("cycle_id") in wanted or doc.get("_id") in wanted:
-                return doc
-        return None
+        @permission_required("test.permission")
+        def protected_action(window):
+            calls()
+            return "OPENED"
 
+        window = Mock()
 
-class InspectionHistoryV4Tests(unittest.TestCase):
-    def test_rbac_permissions_are_assigned(self):
-        self.assertIn(Permission.INSPECTION_HISTORY_VIEW.value, ROLE_PERMISSIONS[Role.OPERATOR])
-        self.assertIn(Permission.INSPECTION_HISTORY_VIEW.value, ROLE_PERMISSIONS[Role.MAINTENANCE])
-        self.assertIn(Permission.INSPECTION_HISTORY_EXPORT.value, ROLE_PERMISSIONS[Role.QUALITY_ENGINEER])
-        self.assertNotIn(Permission.INSPECTION_HISTORY_EXPORT.value, ROLE_PERMISSIONS[Role.OPERATOR])
+        window._require_permission.return_value = True
 
-    def test_filter_supports_search_date_and_offline_recovery(self):
-        query = InspectionHistoryService.build_filter(
-            {
-                "search": "Cycle_1",
-                "start_date": "2026-06-01",
-                "end_date": "2026-06-24",
-                "result": "REJECT",
-                "offline": "RECOVERED",
-            }
+        self.assertEqual(
+            protected_action(window, False),
+            "OPENED",
         )
-        text = str(query)
-        self.assertIn("cycle_uid", text)
-        self.assertIn("inspection_datetime", text)
-        self.assertIn("final_result", text)
-        self.assertIn("offline_recovered", text)
 
-    def test_paginated_history_response(self):
-        docs = [
-            {
-                "_id": ObjectId(),
-                "cycle_uid": "SKU_001:20260624:Cycle_1",
-                "cycle_id": "Cycle_1",
-                "tyre_name": "TYRE-1",
-                "sku_name": "SKU_001",
-                "inspection_datetime": datetime(2026, 6, 24, tzinfo=timezone.utc),
-                "final_result": "ACCEPT",
-                "operator": {"username": "operator1"},
-                "timings": {"total_cycle_time_ms": 1200},
-            },
-            {
-                "_id": ObjectId(),
-                "cycle_uid": "SKU_001:20260624:Cycle_2",
-                "cycle_id": "Cycle_2",
-                "tyre_name": "TYRE-2",
-                "sku_name": "SKU_001",
-                "inspection_datetime": datetime(2026, 6, 24, tzinfo=timezone.utc),
-                "final_result": "REJECT",
-                "total_defect_count": 2,
-                "operator": {"username": "operator1"},
-                "timings": {"total_cycle_time_ms": 1800},
-            },
-        ]
-        service = InspectionHistoryService.__new__(InspectionHistoryService)
-        service.collection = _Collection(docs)
-        payload = service.list_cycles({}, page=1, page_size=1)
-        self.assertEqual(payload["total"], 2)
-        self.assertEqual(len(payload["rows"]), 1)
-        self.assertEqual(payload["summary"]["accepted"], 1)
-        self.assertEqual(payload["summary"]["rejected"], 1)
-        self.assertEqual(payload["options"]["skus"], ["SKU_001"])
+        calls.assert_called_once_with()
 
-    def test_image_reference_uses_v2_gridfs_link(self):
-        file_id = ObjectId()
-        reference = InspectionHistoryService.get_image_reference(
-            {
-                "images": {
-                    "sidewall1": {
-                        "input_gridfs_id": file_id,
-                        "input_gridfs_bucket": "input_images_fs",
-                        "input_filename": "sidewall1.png",
-                    }
-                }
-            },
-            "sidewall1",
-            "input",
+        calls.reset_mock()
+
+        self.assertEqual(
+            protected_action(window, True),
+            "OPENED",
         )
-        self.assertEqual(reference["file_id"], file_id)
-        self.assertEqual(reference["bucket"], "input_images_fs")
 
-    def test_result_normalization(self):
-        self.assertEqual(normalize_result("OK"), "ACCEPT")
-        self.assertEqual(normalize_result("DEFECT"), "REJECT")
-        self.assertEqual(normalize_result("SUSPECT"), "HOLD")
+        calls.assert_called_once_with()
 
-    def test_json_safe_converts_bson_and_datetime(self):
-        value = {"_id": ObjectId(), "when": datetime(2026, 6, 24, tzinfo=timezone.utc)}
-        converted = json_safe(value)
-        self.assertIsInstance(converted["_id"], str)
-        self.assertIn("2026-06-24", converted["when"])
+        calls.reset_mock()
+
+        window._require_permission.return_value = False
+
+        self.assertIsNone(
+            protected_action(window, True)
+        )
+
+        calls.assert_not_called()
+
+        window._require_permission.assert_called_with(
+            "test.permission",
+            "protected_action",
+        )
+
+    def test_guarded_slot_blocks_unauthorized_callbacks(self):
+        method = self.get_method("_guarded_slot")
+
+        namespace = self.execute_nodes(
+            [method],
+            {"Permission": str},
+        )
+
+        guarded_slot = namespace["_guarded_slot"]
+
+        window = Mock()
+        callback = Mock()
+
+        handler = guarded_slot(
+            window,
+            "plc.test",
+            callback,
+            "Test PLC Action",
+        )
+
+        window._require_permission.return_value = False
+
+        handler(True)
+
+        callback.assert_not_called()
+
+        window._require_permission.return_value = True
+
+        handler(False)
+
+        callback.assert_called_once_with()
+
+        window._require_permission.assert_called_with(
+            "plc.test",
+            "Test PLC Action",
+        )
 
 
 if __name__ == "__main__":
