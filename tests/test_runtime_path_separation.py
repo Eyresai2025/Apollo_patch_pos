@@ -8,6 +8,32 @@ from src.COMMON.config import ConfigManager
 
 
 class RuntimePathSeparationTests(unittest.TestCase):
+
+
+    def setUp(self):
+        import os
+        from unittest.mock import patch
+
+        super().setUp()
+
+        environment = patch.dict(os.environ, {}, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        for key in (
+            "APOLLO_RUNTIME_ROOT",
+            "MEDIA_ROOT",
+            "MODEL_DIR",
+            "CAPTURE_DIR",
+            "OUTPUT_DIR",
+            "RECIPE_BACKUP_DIR",
+            "VALIDATION_REPORT_DIR",
+            "LOG_DIR",
+            "AUTH_DB_PATH",
+            "INSPECTION_OUTBOX_PATH",
+        ):
+            os.environ.pop(key, None)
+
     def _env(self, project: Path, extra: str = "") -> Path:
         env = project / ".env"
         env.write_text(
